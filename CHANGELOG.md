@@ -5,6 +5,94 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- Audit fix (2026-12-31 report): CRLF/Host/URL injection is
+  refused in every S3 builder field (access key, region,
+  session token, bucket, endpoint base path, `x-amz-meta-*`
+  name/value) and the public `canonical_headers` primitive now
+  folds control bytes in values and strips non-token bytes
+  from names so it cannot emit an injected header line;
+  `LocalStore.put` pins the parent directory dev/inode before
+  staging and re-verifies it before and after the rename
+  (removing the placed object and failing on a swapped
+  parent), on top of the existing symlink/staging-inode
+  checks. The residual verify-to-rename race for an attacker
+  who can already write inside the root remains documented:
+  Fs exposes no descriptor-relative rename.
+
+- Differential round 2: overlong UTF-8 (`%c0%ae`) and legacy
+  `%uXXXX` traversal escapes, encoded `;`/trailing dot-space
+  padding (`..%3b`, `..%20`, `..%c2%a0`), segments ending in a
+  dot or space, and more foldable dot/separator lookalikes are
+  refused in keys/prefixes (list-prefix filters may still end
+  in a dot). The active-content sniff now covers browser HTML
+  tag signatures (`<body`, `<div`, `<form`, `<math`, …) over
+  the 1024 bytes browsers sniff, UTF-16 documents, and
+  nonstandard active types (`image/svg`, `text/xhtml`,
+  ECMAScript spellings); download/disposition filenames refuse
+  bidi/zero-width characters. inet_aton endpoint forms
+  (`127.1`, `2130706433`, `0x7f000001`) classify as IP
+  literals and IPv6 literals are fully validated. XML parsing
+  refuses nested markup in leaf fields, empty common prefixes,
+  and duplicate error fields, while pretty-printed container
+  whitespace no longer trips the field cap. Locally, the
+  joined prefix + key length is capped, `.bloodstack-*` store
+  prefixes are reserved, and a quota-lock sentinel planted as
+  a symlink/hard link is refused. Eight tests added (48
+  total), including coverage restored for metadata count,
+  joined-key length, credential ASCII, oversize on-disk
+  get/head, safe head type, the disabled listing cap, and
+  common-prefix page tokens.
+- Differential-review hardening: encoded traversal shapes are
+  refused in keys/prefixes (percent- and double-encoded
+  dot/slash/backslash segments, `..;` path parameters,
+  trailing-space dot segments, Unicode foldable dot/separator
+  lookalikes; literal percent keys stay legal); presigned
+  DELETE is capped at 1 hour like unbounded PUT; access keys
+  are held to the provider alphabet (no Authorization-parameter
+  injection), secret/session-token/metadata/cache-control values
+  must be printable ASCII, content-type parameters are validated
+  (token/quoted-string, no POST-policy or form-field injection),
+  virtual-host style over an IP endpoint is refused, and the
+  signed host is lowercased. List/error XML parsing is now a
+  bounded structure-aware parser: phantom elements inside
+  comments/CDATA, duplicate fields, control/bidi field content,
+  and truncated-without-token listings are refused, entity
+  decoding is linear (bare-ampersand quadratic fixed), and
+  control/bidi character references are left literal. Local
+  staging files are claimed with `O_CREAT|O_EXCL` and
+  inode-verified before rename (planted symlink/hard link at
+  the staging name is never followed or published), hard-linked
+  objects are refused by get/head/exists/list, quota check +
+  stage + rename (and delete) run under an exclusive advisory
+  lock per tenant base, `.bloodstack-*` names are reserved, and
+  `LocalStore.page_token_secret` makes pagination tokens
+  HMAC-signed and prefix/delimiter-bound. Negative tests cover
+  each refusal (40 tests at that point).
+- Storage hardening beyond traversal/symlink: strict bucket
+  (S3 DNS rules), region, access-key/secret/session-token, and
+  structured endpoint validation (userinfo/query/fragment/dot
+  segments refused; plain http only to loopback or with
+  `allow_insecure_http`); signing-clock, range, and list
+  parameter bounds. Presigned PUT is capped at 1 hour, with new
+  bounded `presign_put_limited` (signed content-length/type) and
+  `presign_post_upload` (signed POST policy with
+  content-length-range) variants plus `presign_get_download`.
+  One put policy gate for both drivers: `max_object_bytes`
+  (default 100 MiB, 0 opts out), metadata bounds (32 entries,
+  2 KB total, no duplicates), storage-class allowlist, and
+  active-content (html/svg/js/xhtml by type, extension, or body
+  sniff) downgrade to octet-stream + attachment unless
+  `allow_active_content` is set; explicit safe content types are
+  preserved and `PutOptions.content_type` now defaults to ""
+  (unspecified) instead of octet-stream. Local puts are atomic
+  (stage + sync + rename, old object survives refused/crashed
+  puts), with `max_total_bytes`/`max_objects` quota,
+  `max_list_objects` listing bound, `list_objects_page`
+  pagination, stat-based head, and get/head size caps. List XML
+  parsing is bounded and cursor-based (`parse_list_xml_checked`:
+  5 MiB input cap, 1000-entry cap, DTD refused, CDATA/numeric
+  entities decoded). Negative tests cover each refusal.
+
 - Traversal/symlink hardening: S3 keys, `Config.prefix`, list
   prefixes, local keys, and `LocalStore.prefix` now reject `.` /
   `..` / empty segments, leading slashes, backslashes, and control

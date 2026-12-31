@@ -16,6 +16,29 @@ namespace bloodstack_storage
 // the Unix epoch, UTC), which keeps signatures deterministic and
 // testable against published SigV4 vectors.
 
+// Default single-object cap for put builders, presigned uploads,
+// and the local driver. Bodies are held in memory (single-part
+// only), so an unbounded default would be a memory DoS handed to
+// whoever supplies the body. Raise it explicitly for larger
+// objects; 0 disables the cap and is an explicit opt-out.
+pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 104857600
+// An unbounded presigned PUT is a bearer upload capability, so its
+// lifetime is capped far below the 7-day SigV4 maximum. The bounded
+// variants (presign_put_limited, presign_post_upload) sign the size
+// and type and may live longer.
+pub const MAX_PRESIGN_PUT_SECONDS: u64 = 3600
+// A presigned DELETE is a destructive bearer capability, so it
+// gets the same short cap as an unbounded PUT instead of the
+// 7-day SigV4 maximum GET/HEAD keep.
+pub const MAX_PRESIGN_DELETE_SECONDS: u64 = 3600
+pub const MAX_PRESIGN_BOUNDED_PUT_SECONDS: u64 = 86400
+pub const MAX_LIST_XML_BYTES: u64 = 5242880
+pub const MAX_LIST_OBJECTS: u64 = 1000
+// Signing clocks outside 1970..2100 are refused: a wildly wrong
+// clock produces signatures that are already expired or valid in a
+// year the SigV4 date format cannot express.
+pub const MAX_EPOCH: u64 = 4102444800
+
 pub struct Config {
     pub endpoint: str = "https://s3.amazonaws.com",
     pub region_name: str = "us-east-1",
@@ -27,13 +50,33 @@ pub struct Config {
     pub path_style: bool = false,
     // Prepended to every key (a trailing slash is added when needed).
     pub prefix: str = "",
+    // Plain http sends signed headers and any session token in the
+    // clear, so it is refused except to a loopback endpoint (local
+    // development) unless this explicit opt-in is set.
+    pub allow_insecure_http: bool = false,
+    // Per-object byte cap for build_put and presigned uploads.
+    // 0 disables the cap (explicit opt-out).
+    pub max_object_bytes: u64 = DEFAULT_MAX_OBJECT_BYTES,
 }
 
 pub struct PutOptions {
-    pub content_type: str = "application/octet-stream",
+    // "" means unspecified: the type is guessed from the key, with
+    // active types (html/svg/js) downgraded to octet-stream. An
+    // explicit type is preserved, except that active content is
+    // still downgraded unless allow_active_content is set.
+    pub content_type: str = "",
     pub cache_control: str = "",
     pub storage_class: str = "",
     pub metadata: Vec<(str, str)> = [],
+    // "", "attachment", "inline", optionally with
+    // ; filename="name". Active content that is downgraded is
+    // forced to "attachment".
+    pub content_disposition: str = "",
+    // Opt-in to storing/serving active content (text/html,
+    // image/svg+xml, JavaScript, XHTML) under its real type. Only
+    // safe when objects are served from a cookie-free origin that
+    // is not the application origin (stored XSS otherwise).
+    pub allow_active_content: bool = false,
 }
 
 pub struct Request {
@@ -64,6 +107,27 @@ pub struct ListResult {
     pub common_prefixes: Vec<str> = [],
     pub is_truncated: bool = false,
     pub next_token: str = "",
+}
+
+// A presigned PUT whose content-length and content-type are signed
+// headers: the server rejects an upload that does not send exactly
+// these header values, which bounds the bearer capability to one
+// object of one size and type.
+pub struct PresignedPut {
+    pub url: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub content_type: str = "",
+    pub content_length: u64 = 0,
+}
+
+// A presigned POST upload: POST multipart/form-data to url with
+// every field in fields (in order) and the file part last. The
+// signed policy enforces bucket, key, content type, and the
+// content-length range on the server.
+pub struct PostUpload {
+    pub url: str = "",
+    pub fields: Vec<(str, str)> = [],
+    pub policy: str = "",
 }
 
 pub const EMPTY_SHA256: str =
@@ -122,7 +186,12 @@ fn collapse_ws(s: str) -> str {
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
-        if b == 32 || b == 9 {
+        if b == 32 || b == 9 || b < 32 || b == 127 {
+            // Controls (CR/LF above all) fold to a space: a header
+            // value must never be able to break out of its line in
+            // the canonical block, even via the public
+            // canonical_headers primitive. Builders reject such
+            // values outright; this is the second wall.
             if started { pending_space = true }
         } else {
             if pending_space { buf.push_byte(32); pending_space = false }
@@ -134,8 +203,496 @@ fn collapse_ws(s: str) -> str {
     buf.to_str() ?? s.clone()
 }
 
-fn has_bad_header_chars(s: str) -> bool {
-    s.contains("\r") || s.contains("\n")
+fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Printable ASCII (space allowed only where allow_space): header
+// values, credentials, and metadata cross transports that reject
+// or mangle non-ASCII bytes, and bidi/zero-width codepoints in a
+// value are display spoofing when the value is logged or shown.
+fn is_printable_ascii(s: str, allow_space: bool) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b > 126 || b < 32 || (b == 32 && !allow_space) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn hex_value(b: u8) -> i64 {
+    if is_digit(b) { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+// One percent-decoding pass over raw bytes: valid %XX escapes
+// become the byte they name; a bare % stays literal. Used only
+// to decide whether a segment is a traversal shape in disguise,
+// never to rewrite the caller's key. Bytes, not str, so a
+// decoded segment that is not valid UTF-8 is still inspected.
+fn percent_decode_once(data: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        let b = data[i]
+        if b == 37 && i + 2 < data.len() {
+            let hi = hex_value(data[i + 1])
+            let lo = hex_value(data[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push((hi * 16 + lo).to_u8())
+                i = i + 3
+                continue
+            }
+        }
+        out.push(b)
+        i = i + 1
+    }
+    out
+}
+
+// A segment is a traversal shape in disguise when repeated
+// percent-decoding (a proxy, browser, or S3-compatible gateway
+// may decode once more than this package encodes) turns it into
+// "." or "..", or reveals a slash, backslash, or control byte
+// the literal segment did not contain: "%2e%2e%2f", "..%2f",
+// "%252e%252e", "a%5cb". A bare "%" or an escape for an ordinary
+// byte ("100%25", "a%20b") is a legitimate literal key and
+// stays legal.
+// Overlong UTF-8 in a percent-decoded segment ("%c0%ae" for
+// ".", "%e0%80%af" for "/"): obsolete decoders fold these to
+// the ASCII byte, so the escape is a traversal shape even
+// though no literal dot or slash ever appears.
+fn bytes_have_overlong_utf8(data: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 1 >= data.len() { break }
+        let b = data[i]
+        let next = data[i + 1]
+        if (b == 192 || b == 193) && next >= 128 && next <= 191 {
+            return true
+        }
+        if i + 2 < data.len() {
+            let third = data[i + 2]
+            if third >= 128 && third <= 191 &&
+               ((b == 224 && next >= 128 && next <= 159) ||
+                (b == 240 && next >= 128 && next <= 143)) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// A decoded code unit is traversal-relevant when it names a
+// dot, separator, semicolon, space, control, or foldable
+// lookalike — or a "%", "+", or "&", which would start another
+// decoding layer ("%u002bAC4ALgAv-" decodes to a UTF-7 "../").
+fn code_unit_is_traversal(value: u64) -> bool {
+    value == 46 || value == 47 || value == 92 ||
+        value == 59 || value == 32 || value == 37 ||
+        value == 43 || value == 38 ||
+        value < 32 || value == 127 ||
+        value == 65295 || value == 65308 || value == 65128 ||
+        value == 65119 || value == 8725 || value == 10744 ||
+        value == 10741 || value == 8260 || value == 10742 ||
+        value == 10743 || value == 10745 || value == 65307 ||
+        value == 65108 || value == 65283 || value == 65342 ||
+        value == 65294 || value == 12290 || value == 8228 ||
+        value == 8229
+}
+
+// Legacy %uXXXX escapes (old IIS) naming a traversal code
+// unit: "%u002e%u002e%u002f" is "../" to a decoder that
+// speaks it.
+fn bytes_have_percent_u_traversal(data: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 5 >= data.len() { break }
+        if data[i] == 37 && (data[i + 1] == 117 || data[i + 1] == 85) {
+            let value: u64 = 0
+            let valid = true
+            let j: u64 = 0
+            loop {
+                if j >= 4 { break }
+                let digit = hex_value(data[i + 2 + j])
+                if digit < 0 { valid = false; break }
+                value = value * 16 + digit.to_u64()
+                j = j + 1
+            }
+            if valid && code_unit_is_traversal(value) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn base64_value(b: u8) -> i64 {
+    if b >= 65 && b <= 90 { (b - 65).to_i64() }
+    else if b >= 97 && b <= 122 { (b - 71).to_i64() }
+    else if b >= 48 && b <= 57 { (b + 4).to_i64() }
+    else if b == 43 { 62 }
+    else if b == 47 { 63 }
+    else { -1 }
+}
+
+// UTF-7 shifted sequences ("+AC4ALgAv-" is "../", "+AFw-" is
+// a backslash, "+/w8-" a fullwidth solidus): a mail/HTML-era
+// decoder between here and the disk folds them before any
+// path split, and the base64 alphabet contains "/" and "+",
+// so a sequence can span what looks like a segment boundary.
+// "+-" is the literal-plus escape and stays legal, as does a
+// "+" whose shifted units name nothing traversal-relevant
+// ("my+file-name.txt").
+fn bytes_have_utf7_traversal(data: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        if data[i] == 43 && i + 1 < data.len() && data[i + 1] != 45 {
+            let bits: u64 = 0
+            let nbits: u64 = 0
+            let j = i + 1
+            loop {
+                if j >= data.len() { break }
+                let sextet = base64_value(data[j])
+                if sextet < 0 { break }
+                bits = bits * 64 + sextet.to_u64()
+                nbits = nbits + 6
+                if nbits >= 16 {
+                    nbits = nbits - 16
+                    let unit = bits / (1 << nbits) % 65536
+                    if code_unit_is_traversal(unit) {
+                        return true
+                    }
+                    bits = bits % (1 << nbits)
+                }
+                j = j + 1
+            }
+            if j > i + 1 { i = j; continue }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// HTML/XML character references naming a traversal code
+// unit: "&#46;&#46;&#47;", "&#x2e;&#x2e;&#x2f;" (the
+// semicolon is optional to an HTML tokenizer), and the named
+// forms "&period;&period;&sol;", "&bsol;", "&semi;",
+// "&percnt;", "&plus;", "&amp;", "&Tab;", "&NewLine;". An
+// intermediary that entity-decodes a key or prefix once more
+// than this package encodes sees the dot segment.
+fn bytes_have_entity_traversal(data: Vec<u8>) -> bool {
+    for named in [
+        "&period;", "&sol;", "&bsol;", "&semi;", "&percnt;",
+        "&plus;", "&amp;", "&Tab;", "&NewLine;",
+    ] {
+        let needle = bytes_of(named)
+        let at: u64 = 0
+        loop {
+            if at + needle.len() > data.len() { break }
+            let matched = true
+            let k: u64 = 0
+            loop {
+                if k >= needle.len() { break }
+                if data[at + k] != needle[k] {
+                    matched = false
+                    break
+                }
+                k = k + 1
+            }
+            if matched { return true }
+            at = at + 1
+        }
+    }
+    let i: u64 = 0
+    loop {
+        if i + 2 >= data.len() { break }
+        if data[i] == 38 && data[i + 1] == 35 {
+            let j = i + 2
+            let base: u64 = 10
+            if j < data.len() && (data[j] == 120 || data[j] == 88) {
+                base = 16
+                j = j + 1
+            }
+            let value: u64 = 0
+            let digits: u64 = 0
+            loop {
+                if j >= data.len() { break }
+                let digit = if base == 16 {
+                    hex_value(data[j])
+                } else if is_digit(data[j]) {
+                    (data[j] - 48).to_i64()
+                } else { -1 }
+                if digit < 0 { break }
+                if value <= 1114111 {
+                    value = value * base + digit.to_u64()
+                }
+                digits = digits + 1
+                j = j + 1
+            }
+            if digits > 0 && code_unit_is_traversal(value) {
+                return true
+            }
+            if j > i + 2 { i = j; continue }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Backslash escapes a JS/CSS/shell-style intermediary
+// decodes: octal "\056\056\057", hex "\x2e\x2e\x2f", and
+// unicode "\u002e\u002e\u002f". A literal backslash is
+// already refused by validate_segments and a percent-decoded
+// one by the byte scan below; this keeps the class refused
+// for every caller of the segment check (listing walk
+// included) and names the octal form explicitly.
+fn bytes_have_backslash_escape_traversal(data: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 1 >= data.len() { break }
+        if data[i] == 92 {
+            let next = data[i + 1]
+            if next >= 48 && next <= 55 {
+                let value: u64 = 0
+                let j = i + 1
+                loop {
+                    if j >= data.len() || j >= i + 4 { break }
+                    if data[j] < 48 || data[j] > 55 { break }
+                    value = value * 8 + (data[j] - 48).to_u64()
+                    j = j + 1
+                }
+                if code_unit_is_traversal(value) { return true }
+                i = j
+                continue
+            }
+            if next == 120 || next == 117 {
+                let want: u64 = if next == 120 { 2 } else { 4 }
+                if i + 1 + want < data.len() {
+                    let value: u64 = 0
+                    let valid = true
+                    let j: u64 = 0
+                    loop {
+                        if j >= want { break }
+                        let digit = hex_value(data[i + 2 + j])
+                        if digit < 0 { valid = false; break }
+                        value = value * 16 + digit.to_u64()
+                        j = j + 1
+                    }
+                    if valid && code_unit_is_traversal(value) {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Every non-percent disguise layer, checked on the literal
+// bytes and after each percent-decoding pass: "%2bAC4ALgAv-"
+// and "%26%2346%3B" reveal their UTF-7/entity form one pass
+// down.
+fn bytes_have_disguised_traversal(data: Vec<u8>) -> bool {
+    bytes_have_percent_u_traversal(data) ||
+        bytes_have_utf7_traversal(data) ||
+        bytes_have_entity_traversal(data) ||
+        bytes_have_backslash_escape_traversal(data)
+}
+
+fn segment_is_encoded_traversal(segment: str) -> bool {
+    let data = bytes_of(segment)
+    let pass: u64 = 0
+    loop {
+        if pass >= 8 { break }
+        if bytes_have_disguised_traversal(data) { return true }
+        let decoded = percent_decode_once(data)
+        if decoded.len() == data.len() { break }
+        data = decoded
+        if bytes_have_overlong_utf8(data) { return true }
+        // The head before a ";" path parameter is what a
+        // Java-style intermediary keeps: "..%3b", ".%3bx", and
+        // a decoded trailing dot/space ("..%20", "file%2e")
+        // alias the same way their literal forms do.
+        let head_len = data.len()
+        let hi: u64 = 0
+        loop {
+            if hi >= data.len() { break }
+            if data[hi] == 59 { head_len = hi; break }
+            hi = hi + 1
+        }
+        // Strip decoded trailing spaces, ASCII and Unicode
+        // (NBSP, ideographic, en/em spaces, BOM): "..%20" and
+        // "..%c2%a0" pad a dot segment the same way.
+        let core_len = head_len
+        loop {
+            if core_len == 0 { break }
+            if data[core_len - 1] == 32 {
+                core_len = core_len - 1
+                continue
+            }
+            if core_len >= 2 && data[core_len - 2] == 194 &&
+               data[core_len - 1] == 160 {
+                core_len = core_len - 2
+                continue
+            }
+            if core_len >= 3 && data[core_len - 3] == 227 &&
+               data[core_len - 2] == 128 && data[core_len - 1] == 128 {
+                core_len = core_len - 3
+                continue
+            }
+            if core_len >= 3 && data[core_len - 3] == 226 &&
+               ((data[core_len - 2] == 128 &&
+                 data[core_len - 1] >= 128 &&
+                 data[core_len - 1] <= 138) ||
+                (data[core_len - 2] == 128 &&
+                 data[core_len - 1] == 175) ||
+                (data[core_len - 2] == 129 &&
+                 data[core_len - 1] == 159)) {
+                core_len = core_len - 3
+                continue
+            }
+            if core_len >= 3 && data[core_len - 3] == 239 &&
+               data[core_len - 2] == 187 && data[core_len - 1] == 191 {
+                core_len = core_len - 3
+                continue
+            }
+            break
+        }
+        if core_len < head_len { return true }
+        if head_len == 1 && data[0] == 46 { return true }
+        if head_len == 2 && data[0] == 46 && data[1] == 46 {
+            return true
+        }
+        if head_len > 0 && data[head_len - 1] == 46 {
+            // A decoded segment ending in a dot only counts
+            // when decoding produced that ending; the literal
+            // form is validate_segments' own rule.
+            if head_len < data.len() ||
+               segment.byte(segment.len() - 1) != 46 {
+                return true
+            }
+        }
+        for b in data {
+            if b == 47 || b == 92 || b < 32 || b == 127 {
+                return true
+            }
+        }
+        pass = pass + 1
+    }
+    false
+}
+
+// Unicode lookalikes that some filesystems, proxies, and
+// frameworks fold to "/" or "\\" under NFKC or width folding:
+// fullwidth and small-form solidus/reverse solidus, division
+// slash, big solidus/reverse solidus, and the fullwidth percent
+// sign that can start a folded escape.
+fn segment_has_foldable_separator(segment: str) -> bool {
+    segment.contains("\u{ff0f}") || segment.contains("\u{ff3c}") ||
+        segment.contains("\u{fe68}") || segment.contains("\u{fe5f}") ||
+        segment.contains("\u{2215}") || segment.contains("\u{29f8}") ||
+        segment.contains("\u{29f5}") || segment.contains("\u{ff05}") ||
+        segment.contains("\u{2044}") || segment.contains("\u{29f6}") ||
+        segment.contains("\u{29f7}") || segment.contains("\u{29f9}")
+}
+
+// A segment made only of dot lookalikes (one/two dot leaders,
+// ellipsis, fullwidth/ideographic full stop) that folds to "."
+// or "..": "‥", "․․", "．．".
+fn segment_is_foldable_dots(segment: str) -> bool {
+    let folded = segment
+        .replace("\u{2024}", ".")
+        .replace("\u{2025}", "..")
+        .replace("\u{2026}", "...")
+        .replace("\u{ff0e}", ".")
+        .replace("\u{3002}", ".")
+        .replace("\u{fe52}", ".")
+        .replace("\u{ff61}", ".")
+    folded != segment && (folded == "." || folded == "..")
+}
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn is_lower_alpha(b: u8) -> bool { b >= 97 && b <= 122 }
+fn is_upper_alpha(b: u8) -> bool { b >= 65 && b <= 90 }
+fn is_alpha(b: u8) -> bool { is_lower_alpha(b) || is_upper_alpha(b) }
+fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+fn validate_epoch(now_epoch: u64) -> Result<str, str> {
+    if now_epoch > MAX_EPOCH {
+        return .Err("now_epoch is outside the supported range (1970..2100)")
+    }
+    .Ok("ok")
+}
+
+// RFC 4648 base64 with padding, for POST policy documents.
+pub fn base64_encode(data: Vec<u8>) -> str {
+    let ALPHABET: str =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        let b0 = data[i].to_u64()
+        let b1 = if i + 1 < data.len() { data[i + 1].to_u64() } else { 0 }
+        let b2 = if i + 2 < data.len() { data[i + 2].to_u64() } else { 0 }
+        buf.push_byte(ALPHABET.byte(b0 / 4))
+        buf.push_byte(ALPHABET.byte((b0 % 4) * 16 + b1 / 16))
+        if i + 1 < data.len() {
+            buf.push_byte(ALPHABET.byte((b1 % 16) * 4 + b2 / 64))
+        } else {
+            buf.push_byte(61)
+        }
+        if i + 2 < data.len() {
+            buf.push_byte(ALPHABET.byte(b2 % 64))
+        } else {
+            buf.push_byte(61)
+        }
+        i = i + 3
+    }
+    buf.to_str() ?? ""
+}
+
+fn json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let HEX: str = "0123456789abcdef"
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { buf.push_byte(92); buf.push_byte(34) }
+        else if b == 92 { buf.push_byte(92); buf.push_byte(92) }
+        else if b < 32 {
+            buf.push_byte(92)
+            buf.push_byte(117)
+            buf.push_byte(48)
+            buf.push_byte(48)
+            buf.push_byte(HEX.byte(b.to_u64() / 16))
+            buf.push_byte(HEX.byte(b.to_u64() % 16))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
 }
 
 // ---------- percent encoding ----------
@@ -212,6 +769,14 @@ pub fn date_stamp(now_epoch: u64) -> str {
     "${pad4(y)}${pad2(m)}${pad2(d)}"
 }
 
+// "2013-05-24T00:00:00Z" form used by POST policy expiration.
+pub fn iso8601_utc(now_epoch: u64) -> str {
+    let days = now_epoch / 86400
+    let secs = now_epoch % 86400
+    let (y, m, d) = civil(days)
+    "${pad4(y)}-${pad2(m)}-${pad2(d)}T${pad2(secs / 3600)}:${pad2((secs % 3600) / 60)}:${pad2(secs % 60)}Z"
+}
+
 // ---------- SigV4 core ----------
 
 fn sort_pairs(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
@@ -255,7 +820,21 @@ pub fn canonical_query(pairs: Vec<(str, str)>) -> str {
 pub fn canonical_headers(headers: Vec<(str, str)>) -> (str, str) {
     let lowered = Vec.new<(str, str)>()
     for h in headers {
-        lowered.push((lower(trim(h.0)), collapse_ws(h.1)))
+        // Header names keep only token bytes: CR/LF, colon, and
+        // space in a name are header injection into the canonical
+        // block, never a name a signer should emit.
+        let raw_name = lower(trim(h.0))
+        let name_ok = !raw_name.is_empty()
+        let ni: u64 = 0
+        loop {
+            if ni >= raw_name.len() { break }
+            let nb = raw_name.byte(ni)
+            if nb <= 32 || nb >= 127 || nb == 58 { name_ok = false }
+            ni = ni + 1
+        }
+        if name_ok {
+            lowered.push((raw_name, collapse_ws(h.1)))
+        }
     }
     let sorted = sort_pairs(lowered)
     let block = ""
@@ -320,17 +899,6 @@ pub fn sigv4_signature(
 
 // ---------- key / config validation ----------
 
-fn has_control_chars(s: str) -> bool {
-    let i: u64 = 0
-    loop {
-        if i >= s.len() { break }
-        let b = s.byte(i)
-        if b < 32 || b == 127 { return true }
-        i = i + 1
-    }
-    false
-}
-
 // Segment rules shared by keys and prefixes. A "." or ".." segment is
 // rejected even though S3 treats keys as opaque: browsers, proxies,
 // and some S3-compatible clients normalize dot segments (and treat
@@ -344,6 +912,10 @@ fn validate_segments(
     value: str,
     what: str,
     allow_trailing_slash: bool,
+    // A list prefix is a filter, not a path: "file." must stay
+    // usable to match "file.txt", so only keys/prefixes (which
+    // become paths) refuse trailing dots/spaces.
+    allow_trailing_dot_space: bool,
 ) -> Result<str, str> {
     if has_control_chars(value) {
         return .Err("${what} contains control characters")
@@ -354,6 +926,27 @@ fn validate_segments(
     if value.starts_with("/") {
         return .Err("${what} must not start with /")
     }
+    // Whole-value disguise scan before the segment split: a
+    // UTF-7 shifted sequence's base64 alphabet contains "/",
+    // so "+/w8-/secret" (fullwidth solidus) and its
+    // percent-encoded form "%2b/w8-/secret" only decode
+    // across what looks like a segment boundary. Repeated
+    // percent-decoding is checked layer by layer, as in the
+    // per-segment scan.
+    let whole = bytes_of(value)
+    let whole_pass: u64 = 0
+    loop {
+        if whole_pass >= 8 { break }
+        if bytes_have_disguised_traversal(whole) {
+            return .Err(
+                "${what} must not contain encoded . or .. segments",
+            )
+        }
+        let decoded = percent_decode_once(whole)
+        if decoded.len() == whole.len() { break }
+        whole = decoded
+        whole_pass = whole_pass + 1
+    }
     let segments = value.split("/")
     let i: u64 = 0
     loop {
@@ -361,6 +954,74 @@ fn validate_segments(
         let segment = segments[i].clone()
         if segment == "." || segment == ".." {
             return .Err("${what} must not contain . or .. segments")
+        }
+        // The same segment in disguise: percent-encoded (possibly
+        // repeatedly) dot/slash/backslash, a ";" path parameter
+        // a Java-style intermediary strips ("..;/"), trailing
+        // spaces a Windows-style layer trims (".. "), or Unicode
+        // lookalikes that fold to dots or separators. This
+        // package encodes "%" as %25, so a compliant server sees
+        // a literal key; the refusal is for every layer between
+        // here and the disk that decodes or folds one step more.
+        if segment_is_encoded_traversal(segment) ||
+           segment_has_foldable_separator(segment) ||
+           segment_is_foldable_dots(segment) {
+            return .Err(
+                "${what} must not contain encoded . or .. segments",
+            )
+        }
+        // A segment ending in a dot or space ("...", "a.",
+        // "file.txt ") is stripped to a different name by
+        // Windows/SMB layers, aliasing another key; a dot
+        // segment padded with Unicode spaces or followed by a
+        // fullwidth semicolon folds the same way.
+        if !allow_trailing_dot_space &&
+           (segment.ends_with(".") || segment.ends_with(" ")) {
+            return .Err("${what} must not contain . or .. segments")
+        }
+        let core = segment.clone()
+        loop {
+            let stripped = false
+            for suffix in [
+                " ", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}",
+                "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}",
+                "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}",
+                "\u{200a}", "\u{202f}", "\u{205f}", "\u{3000}",
+                "\u{feff}",
+            ] {
+                if core.len() > suffix.len() && core.ends_with(suffix) {
+                    core = core[0..core.len() - suffix.len()].clone()
+                    stripped = true
+                }
+            }
+            if !stripped { break }
+        }
+        if core != segment &&
+           (core == "." || core == ".." || core.ends_with(".")) {
+            return .Err("${what} must not contain . or .. segments")
+        }
+        let lead = segment.clone()
+        loop {
+            if lead.len() <= 1 || !lead.starts_with(" ") { break }
+            lead = lead[1..lead.len()].clone()
+        }
+        if lead != segment && (lead == "." || lead == "..") {
+            return .Err("${what} must not contain . or .. segments")
+        }
+        for marker in [";", "\u{ff1b}", "\u{fe54}"] {
+            let semi = try segment.find(marker)
+            match semi {
+                .Ok(at) => {
+                    let head = segment[0..at].clone()
+                    if head == "." || head == ".." ||
+                       head.ends_with(".") || head.ends_with(" ") {
+                        return .Err(
+                            "${what} must not contain . or .. segments",
+                        )
+                    }
+                }
+                .Err(_) => {}
+            }
         }
         if segment.is_empty() &&
            !(allow_trailing_slash && i + 1 == segments.len() && segments.len() > 1) {
@@ -374,7 +1035,7 @@ fn validate_segments(
 pub fn validate_key(key: str) -> Result<str, str> {
     if key.is_empty() { return .Err("key is empty") }
     if key.len() > 1024 { return .Err("key exceeds 1024 bytes") }
-    validate_segments(key, "key", true)
+    validate_segments(key, "key", true, false)
 }
 
 // A configured prefix (S3 Config.prefix, LocalStore.prefix) is a
@@ -392,7 +1053,7 @@ fn validate_prefix(prefix: str) -> Result<str, str> {
         prefix.clone()
     }
     if normalized.is_empty() { return .Err("prefix must not start with /") }
-    validate_segments(normalized, "prefix", false)
+    validate_segments(normalized, "prefix", false, false)
 }
 
 // A caller-supplied list prefix is a filter, not a path: it may end
@@ -402,7 +1063,7 @@ fn validate_prefix(prefix: str) -> Result<str, str> {
 fn validate_list_prefix(prefix: str) -> Result<str, str> {
     if prefix.is_empty() { return .Ok("") }
     if prefix.len() > 1024 { return .Err("prefix exceeds 1024 bytes") }
-    validate_segments(prefix, "prefix", true)
+    validate_segments(prefix, "prefix", true, true)
 }
 
 // Prefix + key, with the prefix validated and the 1024-byte S3 key
@@ -429,13 +1090,120 @@ fn validated_full_key(config: Config, key: str) -> Result<str, str> {
     full_key(config, checked)
 }
 
+// S3 DNS-compatible bucket rules, enforced for both addressing
+// styles: in virtual-host style the bucket becomes a subdomain, so
+// anything outside these rules is host injection, and in path style
+// it is path/query injection. 3..63 chars of lowercase letters,
+// digits, hyphens, and dots; starts and ends alphanumeric; no
+// adjacent dots; no dot next to a hyphen; not an IPv4 address; no
+// reserved "xn--" prefix or "-s3alias" suffix.
+pub fn validate_bucket(bucket: str) -> Result<str, str> {
+    if bucket.len() < 3 || bucket.len() > 63 {
+        return .Err("bucket name must be 3..63 characters")
+    }
+    if bucket.starts_with("xn--") || bucket.ends_with("-s3alias") {
+        return .Err("bucket name uses a reserved prefix or suffix")
+    }
+    let labels = bucket.split(".")
+    let numeric_labels: u64 = 0
+    for label in labels {
+        if label.is_empty() {
+            return .Err("bucket name must not contain empty labels")
+        }
+        if !is_lower_alpha(label.byte(0)) && !is_digit(label.byte(0)) {
+            return .Err("bucket labels must start with a letter or digit")
+        }
+        let last = label.byte(label.len() - 1)
+        if !is_lower_alpha(last) && !is_digit(last) {
+            return .Err("bucket labels must end with a letter or digit")
+        }
+        let all_digits = true
+        let i: u64 = 0
+        loop {
+            if i >= label.len() { break }
+            let b = label.byte(i)
+            if !is_lower_alpha(b) && !is_digit(b) && b != 45 {
+                return .Err("bucket name contains invalid characters")
+            }
+            if !is_digit(b) { all_digits = false }
+            i = i + 1
+        }
+        if all_digits { numeric_labels = numeric_labels + 1 }
+    }
+    if labels.len() == 4 && numeric_labels == 4 {
+        return .Err("bucket name must not be an IP address")
+    }
+    .Ok(bucket.clone())
+}
+
+// Region names go into the credential scope and signing key; keep
+// them to the shape every provider uses (us-east-1, eu-west-1,
+// auto): lowercase letters, digits, and interior hyphens.
+pub fn validate_region(region_name: str) -> Result<str, str> {
+    if region_name.is_empty() || region_name.len() > 64 {
+        return .Err("region_name must be 1..64 characters")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= region_name.len() { break }
+        let b = region_name.byte(i)
+        if !is_lower_alpha(b) && !is_digit(b) && b != 45 {
+            return .Err("region_name contains invalid characters")
+        }
+        if b == 45 && (i == 0 || i + 1 == region_name.len()) {
+            return .Err("region_name must not start or end with a hyphen")
+        }
+        i = i + 1
+    }
+    .Ok(region_name.clone())
+}
+
 fn validate_config(config: Config) -> Result<str, str> {
-    if config.bucket.is_empty() { return .Err("bucket is empty") }
-    if config.access_key.is_empty() { return .Err("access_key is empty") }
-    if config.secret_key.is_empty() { return .Err("secret_key is empty") }
-    if config.region_name.is_empty() { return .Err("region_name is empty") }
-    if has_bad_header_chars(config.bucket) || config.bucket.contains("/") {
-        return .Err("bucket name is invalid")
+    match validate_bucket(config.bucket) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    match validate_region(config.region_name) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    // The access key is embedded in the Authorization header and
+    // the presigned credential query value. Beyond slash/space/
+    // control, a comma or "=" is Authorization-parameter
+    // injection ("AK,SignedHeaders=host,Signature=...") and a
+    // quote or "&" corrupts header/query parsing downstream, so
+    // the key is held to the alphabet providers actually issue:
+    // letters, digits, "-", "_", ".".
+    if config.access_key.is_empty() || config.access_key.len() > 256 {
+        return .Err("access_key is invalid")
+    }
+    let aki: u64 = 0
+    loop {
+        if aki >= config.access_key.len() { break }
+        let b = config.access_key.byte(aki)
+        if !is_alnum(b) && b != 45 && b != 95 && b != 46 {
+            return .Err("access_key is invalid")
+        }
+        aki = aki + 1
+    }
+    if config.secret_key.is_empty() || config.secret_key.len() > 1024 ||
+       !is_printable_ascii(config.secret_key, false) {
+        return .Err("secret_key is invalid")
+    }
+    // The session token travels as a signed header and in presigned
+    // URLs; anything but printable ASCII without spaces is header
+    // injection or a transport-mangling risk.
+    if config.session_token.len() > 8192 ||
+       !is_printable_ascii(config.session_token, false) {
+        return .Err("session_token is invalid")
+    }
+    match validate_prefix(config.prefix) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    match parse_endpoint(config) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
     }
     .Ok("ok")
 }
@@ -444,37 +1212,368 @@ struct Endpoint {
     scheme: str = "https",
     host: str = "",
     base_path: str = "",
+    // True for an IPv4/IPv6 literal authority: a bucket cannot
+    // become a subdomain of an IP address, so virtual-host style
+    // is refused for these instead of building a host like
+    // "bucket.[::1]:9000" that no resolver or TLS stack accepts.
+    host_is_ip: bool = false,
 }
 
-fn parse_endpoint(endpoint: str) -> Result<Endpoint, str> {
-    let text = trim(endpoint)
+// A numeric host label in inet_aton form: decimal, or 0x hex.
+// "127.1", "2130706433", and "0x7f000001" are all 127.0.0.1 to
+// a resolver even though they are not dotted quads, so they
+// must classify as IP literals (no virtual-host subdomain, and
+// loopback for the plain-http exception), never as hostnames.
+fn numeric_label_value(label: str) -> i64 {
+    if label.is_empty() { return -1 }
+    let digits = label.clone()
+    let base: u64 = 10
+    if label.len() > 2 && label.byte(0) == 48 &&
+       (label.byte(1) == 120 || label.byte(1) == 88) {
+        digits = label[2..label.len()].clone()
+        base = 16
+    }
+    if digits.is_empty() || digits.len() > 10 { return -1 }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= digits.len() { break }
+        let digit = hex_value(digits.byte(i))
+        if digit < 0 || digit.to_u64() >= base { return -1 }
+        value = value * base + digit.to_u64()
+        if value > 4294967295 { return -1 }
+        i = i + 1
+    }
+    value.to_i64()
+}
+
+// True when every label is numeric: an inet_aton IPv4 form
+// (1-4 parts; more parts is a malformed IP, still not a name a
+// bucket can be a subdomain of).
+fn host_is_numeric_ip(bare: str) -> bool {
+    let labels = bare.split(".")
+    if labels.is_empty() { return false }
+    for label in labels {
+        if numeric_label_value(label) < 0 { return false }
+    }
+    true
+}
+
+// IPv6 literal groups, or [] when malformed: hex groups of at
+// most 4 digits, at most one "::", exactly 8 groups after
+// expansion, optional embedded dotted-quad tail. "[gggg::1]"
+// and "[1:2:3]" are refused instead of being signed into a
+// host no resolver accepts.
+fn ipv6_groups(literal: str) -> Vec<u64> {
+    let empty = Vec.new<u64>()
+    let text = literal.clone()
+    let tail_groups = Vec.new<u64>()
+    let last_colon: i64 = -1
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == 58 { last_colon = i.to_i64() }
+        i = i + 1
+    }
+    if text.contains(".") {
+        if last_colon < 0 { return empty }
+        let v4 = text[last_colon.to_u64() + 1..text.len()].clone()
+        let parts = v4.split(".")
+        if parts.len() != 4 { return empty }
+        let values = Vec.new<u64>()
+        for part in parts {
+            let v = numeric_label_value(part)
+            if v < 0 || v > 255 || part.len() > 3 { return empty }
+            values.push(v.to_u64())
+        }
+        tail_groups.push(values[0] * 256 + values[1])
+        tail_groups.push(values[2] * 256 + values[3])
+        text = text[0..last_colon.to_u64() + 1].clone()
+        if text.ends_with("::") {
+            // "::ffff:127.0.0.1" keeps its "::" after the cut.
+        } else {
+            text = text[0..text.len() - 1].clone()
+        }
+    }
+    let double = try text.find("::")
+    let left = text.clone()
+    let right = ""
+    let compressed = false
+    match double {
+        .Ok(at) => {
+            compressed = true
+            left = text[0..at].clone()
+            right = text[at + 2..text.len()].clone()
+            if right.contains("::") { return empty }
+        }
+        .Err(_) => {}
+    }
+    let groups = Vec.new<u64>()
+    let side_index: u64 = 0
+    for side in [left.clone(), right.clone()] {
+        if side.is_empty() {
+            if compressed && side_index == 0 { groups.push(65536) }
+            side_index = side_index + 1
+            continue
+        }
+        for part in side.split(":") {
+            if part.is_empty() || part.len() > 4 { return empty }
+            let value: u64 = 0
+            let j: u64 = 0
+            loop {
+                if j >= part.len() { break }
+                let digit = hex_value(part.byte(j))
+                if digit < 0 { return empty }
+                value = value * 16 + digit.to_u64()
+                j = j + 1
+            }
+            groups.push(value)
+        }
+        if compressed && side_index == 0 {
+            // Placeholder expanded below once the total is known.
+            groups.push(65536)
+        }
+        side_index = side_index + 1
+    }
+    for g in tail_groups { groups.push(g) }
+    let placeholders: u64 = 0
+    for g in groups { if g == 65536 { placeholders = placeholders + 1 } }
+    if compressed {
+        if placeholders != 1 || groups.len() > 8 { return empty }
+        let out = Vec.new<u64>()
+        for g in groups {
+            if g == 65536 {
+                let fill = 8 - (groups.len() - 1)
+                let k: u64 = 0
+                loop {
+                    if k >= fill { break }
+                    out.push(0)
+                    k = k + 1
+                }
+            } else {
+                out.push(g)
+            }
+        }
+        if out.len() != 8 { return empty }
+        return out
+    }
+    if groups.len() != 8 { return empty }
+    groups
+}
+
+fn is_loopback_host(host: str) -> bool {
+    let bare = host.clone()
+    // Strip a :port suffix (not inside an IPv6 literal).
+    if bare.starts_with("[") {
+        let close = try bare.find("]")
+        match close {
+            .Ok(at) => bare = bare[0..at + 1].clone(),
+            .Err(_) => {}
+        }
+    } else {
+        let colon = try bare.find(":")
+        match colon {
+            .Ok(at) => bare = bare[0..at].clone(),
+            .Err(_) => {}
+        }
+    }
+    if bare == "localhost" || bare.ends_with(".localhost") {
+        return true
+    }
+    if bare.starts_with("[") && bare.ends_with("]") {
+        let groups = ipv6_groups(bare[1..bare.len() - 1].clone())
+        if groups.len() != 8 { return false }
+        let head_zero = groups[0] == 0 && groups[1] == 0 &&
+            groups[2] == 0 && groups[3] == 0 && groups[4] == 0
+        if head_zero && groups[5] == 0 && groups[6] == 0 &&
+           groups[7] == 1 {
+            return true
+        }
+        // IPv4-mapped ::ffff:127.x.x.x
+        return head_zero && groups[5] == 65535 &&
+            groups[6] / 256 == 127
+    }
+    if host_is_numeric_ip(bare) {
+        let labels = bare.split(".")
+        if labels.len() == 1 {
+            let value = numeric_label_value(labels[0].clone())
+            return value == 0 || value / 16777216 == 127
+        }
+        let first = numeric_label_value(labels[0].clone())
+        return first == 127 ||
+            (labels.len() == 4 && bare == "0.0.0.0")
+    }
+    false
+}
+
+// Hostname, IPv4, or [IPv6] literal, with an optional :port.
+// Userinfo, query, and fragment never reach here: parse_endpoint
+// rejects them first, because "https://expected@evil" must not
+// silently retarget signed requests (and the session token) to a
+// different host than the operator wrote.
+fn validate_authority(authority: str) -> Result<str, str> {
+    if authority.is_empty() || authority.len() > 253 {
+        return .Err("endpoint host is invalid")
+    }
+    let host = authority.clone()
+    if host.starts_with("[") {
+        let close = try host.find("]")
+        let at = match close {
+            .Ok(v) => v,
+            .Err(_) => return .Err("endpoint host is invalid"),
+        }
+        let literal = host[1..at].clone()
+        if literal.is_empty() || !literal.contains(":") ||
+           ipv6_groups(literal).len() != 8 {
+            return .Err("endpoint host is invalid")
+        }
+        let rest = host[at + 1..host.len()].clone()
+        if rest.is_empty() { return .Ok(authority.clone()) }
+        if !rest.starts_with(":") { return .Err("endpoint host is invalid") }
+        return validate_port(rest[1..rest.len()].clone(), authority)
+    }
+    let colon = try host.find(":")
+    match colon {
+        .Ok(at) => {
+            let name = host[0..at].clone()
+            let port = host[at + 1..host.len()].clone()
+            match validate_hostname(name) {
+                .Ok(_) => {}
+                .Err(m) => return .Err(m),
+            }
+            return validate_port(port, authority)
+        }
+        .Err(_) => {}
+    }
+    validate_hostname(host)
+}
+
+fn validate_port(port: str, authority: str) -> Result<str, str> {
+    if port.is_empty() || port.len() > 5 {
+        return .Err("endpoint port is invalid")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= port.len() { break }
+        let b = port.byte(i)
+        if !is_digit(b) { return .Err("endpoint port is invalid") }
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    if value == 0 || value > 65535 {
+        return .Err("endpoint port is invalid")
+    }
+    .Ok(authority.clone())
+}
+
+fn validate_hostname(name: str) -> Result<str, str> {
+    if name.is_empty() || name.len() > 253 {
+        return .Err("endpoint host is invalid")
+    }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 {
+            return .Err("endpoint host is invalid")
+        }
+        if !is_alnum(label.byte(0)) ||
+           !is_alnum(label.byte(label.len() - 1)) {
+            return .Err("endpoint host is invalid")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= label.len() { break }
+            let b = label.byte(i)
+            if !is_alnum(b) && b != 45 {
+                return .Err("endpoint host is invalid")
+            }
+            i = i + 1
+        }
+    }
+    .Ok(name.clone())
+}
+
+fn parse_endpoint(config: Config) -> Result<Endpoint, str> {
+    let text = trim(config.endpoint)
+    if text.is_empty() { return .Err("endpoint is empty") }
+    if has_control_chars(text) || text.contains(" ") ||
+       text.contains("\\") || text.contains("?") || text.contains("#") {
+        return .Err("endpoint contains invalid characters")
+    }
+    let lowered = lower(text)
     let scheme = "https"
     let rest = text.clone()
-    if text.starts_with("https://") {
+    if lowered.starts_with("https://") {
         rest = text[8..text.len()].clone()
-    } else if text.starts_with("http://") {
+    } else if lowered.starts_with("http://") {
         scheme = "http"
         rest = text[7..text.len()].clone()
     } else if text.contains("://") {
         return .Err("endpoint scheme must be http or https")
     }
     if rest.is_empty() { return .Err("endpoint host is empty") }
-    let host = rest.clone()
+    let authority = rest.clone()
     let base = ""
     let slash = try rest.find("/")
     match slash {
         .Ok(at) => {
-            host = rest[0..at].clone()
+            authority = rest[0..at].clone()
             base = rest[at..rest.len()].clone()
             if base == "/" { base = "" }
-            if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+            if base.ends_with("/") && base.len() > 1 {
+                base = base[0..base.len() - 1].clone()
+            }
         }
         .Err(_) => {}
     }
-    if host.is_empty() || has_bad_header_chars(host) || host.contains(" ") {
-        return .Err("endpoint host is invalid")
+    if authority.contains("@") {
+        return .Err("endpoint must not contain userinfo")
     }
-    .Ok(Endpoint { scheme, host, base_path: base })
+    match validate_authority(authority) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    // Hostnames are case-insensitive and the signed Host header
+    // must match what the transport sends; canonicalize to
+    // lowercase once, here, instead of signing "EXAMPLE.COM"
+    // and sending "example.com".
+    authority = lower(authority)
+    let host_is_ip = authority.starts_with("[")
+    if !host_is_ip {
+        let bare = authority.clone()
+        let colon = try bare.find(":")
+        match colon {
+            .Ok(at) => bare = bare[0..at].clone(),
+            .Err(_) => {}
+        }
+        host_is_ip = host_is_numeric_ip(bare)
+    }
+    if scheme == "http" && !config.allow_insecure_http &&
+       !is_loopback_host(authority) {
+        return .Err(
+            "endpoint uses plain http; set allow_insecure_http to opt in",
+        )
+    }
+    if !base.is_empty() {
+        // The base path is prepended to the canonical URI verbatim,
+        // so it must already be in canonical form: unreserved
+        // characters and slashes only, no dot/empty segments, no
+        // percent-escapes to be reinterpreted downstream.
+        let inner = base[1..base.len()].clone()
+        match validate_segments(inner, "endpoint base path", false, false) {
+            .Ok(_) => {}
+            .Err(m) => return .Err(m),
+        }
+        let i: u64 = 0
+        loop {
+            if i >= inner.len() { break }
+            let b = inner.byte(i)
+            if !is_unreserved(b) && b != 47 {
+                return .Err("endpoint base path contains invalid characters")
+            }
+            i = i + 1
+        }
+    }
+    .Ok(Endpoint { scheme, host: authority, base_path: base, host_is_ip })
 }
 
 // Host and canonical path for a bucket/key under the chosen style.
@@ -482,7 +1581,7 @@ fn host_and_path(
     config: Config,
     key: str,
 ) -> Result<(str, str, str), str> {
-    let ep = match parse_endpoint(config.endpoint) {
+    let ep = match parse_endpoint(config) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
@@ -493,6 +1592,10 @@ fn host_and_path(
             "${ep.base_path}/${uri_encode(config.bucket, true)}${canonical_key_uri(key)}"
         }
         .Ok((ep.scheme, ep.host, path))
+    } else if ep.host_is_ip {
+        .Err(
+            "virtual-host style requires a hostname endpoint; set path_style for IP endpoints",
+        )
     } else {
         let host = "${config.bucket}.${ep.host}"
         let path = if key.is_empty() {
@@ -502,6 +1605,362 @@ fn host_and_path(
         }
         .Ok((ep.scheme, host, path))
     }
+}
+
+// ---------- put policy: quota, metadata, active content ----------
+
+// Types a browser will execute or render as a document when served
+// inline from the application origin. Storing user uploads under
+// these types is stored XSS unless the serving origin is isolated.
+fn is_active_content_type(content_type: str) -> bool {
+    let base = lower(trim(content_type))
+    let semi = try base.find(";")
+    match semi {
+        .Ok(at) => base = trim(base[0..at].clone()),
+        .Err(_) => {}
+    }
+    base == "text/html" || base == "application/xhtml+xml" ||
+        base == "image/svg+xml" || base == "text/javascript" ||
+        base == "application/javascript" || base == "text/x-html" ||
+        base == "application/x-html" || base == "image/svg" ||
+        base == "text/xhtml" || base == "application/xhtml" ||
+        base == "application/html" || base == "text/ecmascript" ||
+        base == "application/ecmascript" ||
+        base == "text/x-javascript" ||
+        base == "application/x-javascript" ||
+        base == "text/jscript" || base == "text/livescript"
+}
+
+// guess_content_type with active types downgraded: an upload named
+// x.html or x.svg must not become inline HTML/SVG by extension.
+fn safe_guess_content_type(key: str) -> str {
+    let guessed = guess_content_type(key)
+    if is_active_content_type(guessed) {
+        "application/octet-stream"
+    } else {
+        guessed
+    }
+}
+
+// Magic sniff for active content in the first bytes, so renaming
+// page.html to page.jpg (or declaring image/jpeg) does not smuggle
+// a document past the type policy. False positives only downgrade
+// the stored type; allow_active_content is the explicit override.
+fn head_looks_active(head: str) -> bool {
+    if head.contains("<!doctype html") || head.contains("<!--") {
+        return true
+    }
+    // Tag signatures a browser's content sniffing treats as
+    // HTML even under an image/text type, each required to be
+    // followed by a tag terminator so "<address>" in a text
+    // file is not "<a ...>".
+    for sig in [
+        "<html", "<head", "<script", "<iframe", "<h1", "<div",
+        "<font", "<table", "<a", "<style", "<title", "<b",
+        "<body", "<br", "<p", "<form", "<button", "<details",
+        "<select", "<math", "<svg", "<object", "<embed",
+        "<video", "<audio", "<img", "<input", "<textarea",
+        "<frameset", "<frame", "<listing", "<plaintext",
+        "<xmp", "<isindex",
+    ] {
+        if head.contains("${sig} ") || head.contains("${sig}>") ||
+           head.contains("${sig}/") || head.contains("${sig}\t") ||
+           head.contains("${sig}\n") || head.contains("${sig}\r") ||
+           head.ends_with(sig) {
+            return true
+        }
+    }
+    head.contains("<?xml") && head.contains("<svg")
+}
+
+fn body_looks_active(body: Vec<u8>) -> bool {
+    // Browsers sniff the first 1024 bytes; padding a document
+    // past a smaller window must not walk it past the policy.
+    let limit = if body.len() > 1024 { 1024 } else { body.len() }
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= limit { break }
+        let b = body[i]
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) }
+        else if b < 128 { buf.push_byte(b) }
+        else { buf.push_byte(32) }
+        i = i + 1
+    }
+    let head = buf.to_str() ?? ""
+    if head_looks_active(head) { return true }
+    // UTF-16 documents (BOM, or a "<" in either byte lane): a
+    // browser decodes these before sniffing, so check the
+    // de-nulled text as well.
+    let utf16 = body.len() >= 2 &&
+        ((body[0] == 255 && body[1] == 254) ||
+         (body[0] == 254 && body[1] == 255) ||
+         (body[0] == 60 && body[1] == 0) ||
+         (body[0] == 0 && body[1] == 60))
+    if utf16 {
+        let plain = std.bytes.Bytes.new()
+        let j: u64 = 0
+        loop {
+            if j >= limit { break }
+            let b = body[j]
+            if b >= 65 && b <= 90 { plain.push_byte(b + 32) }
+            else if b > 0 && b < 128 { plain.push_byte(b) }
+            j = j + 1
+        }
+        let text = plain.to_str() ?? ""
+        if head_looks_active(text) { return true }
+    }
+    false
+}
+
+fn is_token_char(b: u8) -> bool {
+    is_alnum(b) || b == 33 || b == 35 || b == 36 || b == 37 ||
+        b == 38 || b == 39 || b == 42 || b == 43 || b == 45 ||
+        b == 46 || b == 94 || b == 95 || b == 96 || b == 124 ||
+        b == 126
+}
+
+// type/subtype with optional "; name=value" parameters, where a
+// value is a token or a quoted-string. The parameter section is
+// validated, not passed through: this string lands verbatim in
+// a signed header, a POST policy condition, and a multipart form
+// field, so an unchecked parameter is field/policy injection
+// (`image/png; x="},{"key":...`) even where JSON escaping keeps
+// the policy document itself parseable.
+fn validate_content_type(content_type: str) -> Result<str, str> {
+    if content_type.is_empty() || content_type.len() > 255 ||
+       !is_printable_ascii(content_type, true) {
+        return .Err("content_type is invalid")
+    }
+    let text = trim(content_type)
+    let semi = try text.find(";")
+    let base = text.clone()
+    let params = ""
+    match semi {
+        .Ok(at) => {
+            base = trim(text[0..at].clone())
+            params = text[at + 1..text.len()].clone()
+        }
+        .Err(_) => {}
+    }
+    let parts = base.split("/")
+    if parts.len() != 2 { return .Err("content_type is invalid") }
+    for part in parts {
+        if part.is_empty() { return .Err("content_type is invalid") }
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            if !is_token_char(part.byte(i)) {
+                return .Err("content_type is invalid")
+            }
+            i = i + 1
+        }
+    }
+    // Parameter list: name "=" (token | quoted-string), separated
+    // by ";". Quoted-string content is printable ASCII except an
+    // unescaped quote or backslash; a backslash must escape a
+    // printable character.
+    let rest = trim(params)
+    loop {
+        if rest.is_empty() { break }
+        let eq = try rest.find("=")
+        let at = match eq {
+            .Ok(v) => v,
+            .Err(_) => return .Err("content_type is invalid"),
+        }
+        let name = trim(rest[0..at].clone())
+        if name.is_empty() { return .Err("content_type is invalid") }
+        let ni: u64 = 0
+        loop {
+            if ni >= name.len() { break }
+            if !is_token_char(name.byte(ni)) {
+                return .Err("content_type is invalid")
+            }
+            ni = ni + 1
+        }
+        rest = trim(rest[at + 1..rest.len()].clone())
+        if rest.is_empty() { return .Err("content_type is invalid") }
+        if rest.starts_with("\"") {
+            let i: u64 = 1
+            let closed = false
+            loop {
+                if i >= rest.len() { break }
+                let b = rest.byte(i)
+                if b == 92 {
+                    if i + 1 >= rest.len() { break }
+                    i = i + 2
+                    continue
+                }
+                if b == 34 { closed = true; break }
+                i = i + 1
+            }
+            if !closed { return .Err("content_type is invalid") }
+            rest = trim(rest[i + 1..rest.len()].clone())
+        } else {
+            let i: u64 = 0
+            loop {
+                if i >= rest.len() { break }
+                let b = rest.byte(i)
+                if b == 59 || b == 32 { break }
+                if !is_token_char(b) {
+                    return .Err("content_type is invalid")
+                }
+                i = i + 1
+            }
+            if i == 0 { return .Err("content_type is invalid") }
+            rest = trim(rest[i..rest.len()].clone())
+        }
+        if rest.is_empty() { break }
+        if !rest.starts_with(";") {
+            return .Err("content_type is invalid")
+        }
+        rest = trim(rest[1..rest.len()].clone())
+        if rest.is_empty() { return .Err("content_type is invalid") }
+    }
+    .Ok(text)
+}
+
+fn validate_content_disposition(value: str) -> Result<str, str> {
+    if value.is_empty() { return .Ok("") }
+    if value.len() > 512 || has_control_chars(value) ||
+       value.contains("\r") || value.contains("\n") {
+        return .Err("content_disposition is invalid")
+    }
+    let lowered = lower(trim(value))
+    if lowered == "attachment" || lowered == "inline" {
+        return .Ok(lowered)
+    }
+    for kind in ["attachment", "inline"] {
+        let prefix = "${kind}; filename=\""
+        if lowered.starts_with(prefix) && lowered.ends_with("\"") &&
+           lowered.len() > prefix.len() {
+            let name = value[prefix.len()..value.len() - 1].clone()
+            if name.is_empty() || name.contains("\"") ||
+               name.contains("/") || name.contains("\\") ||
+               has_control_chars(name) ||
+               has_unsafe_display_chars(name) {
+                return .Err("content_disposition filename is invalid")
+            }
+            return .Ok(value.clone())
+        }
+    }
+    .Err("content_disposition is invalid")
+}
+
+struct ResolvedPut {
+    content_type: str = "",
+    content_disposition: str = "",
+}
+
+// One policy gate for every put path (S3 builder and local
+// driver): object size cap, metadata bounds, storage-class
+// allowlist, cache-control shape, and the active-content rule.
+// An explicit caller content type is preserved; unspecified types
+// are guessed safely; active content — by declared type, by
+// extension guess, or by body sniff — is downgraded to
+// application/octet-stream with an attachment disposition unless
+// the caller explicitly opted in with allow_active_content.
+fn resolve_put_options(
+    key: str,
+    body: Vec<u8>,
+    options: PutOptions,
+    max_object_bytes: u64,
+) -> Result<ResolvedPut, str> {
+    if max_object_bytes > 0 && body.len() > max_object_bytes {
+        return .Err("object exceeds max_object_bytes (${max_object_bytes})")
+    }
+    if options.metadata.len() > 32 {
+        return .Err("too many metadata entries (max 32)")
+    }
+    let metadata_bytes: u64 = 0
+    let seen = Vec.new<str>()
+    for meta in options.metadata {
+        let name = lower(trim(meta.0))
+        if name.is_empty() || name.len() > 128 {
+            return .Err("invalid metadata name: ${meta.0}")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= name.len() { break }
+            let b = name.byte(i)
+            if !is_lower_alpha(b) && !is_digit(b) && b != 45 {
+                return .Err("invalid metadata name: ${meta.0}")
+            }
+            i = i + 1
+        }
+        if seen.contains(name) {
+            return .Err("duplicate metadata name: ${meta.0}")
+        }
+        seen.push(name.clone())
+        // S3 user metadata values are US-ASCII; non-ASCII bytes
+        // are mangled or rejected by transports and servers, and
+        // bidi controls in a value are display spoofing.
+        if meta.1.len() > 1024 || !is_printable_ascii(meta.1, true) {
+            return .Err("invalid metadata value for ${meta.0}")
+        }
+        metadata_bytes = metadata_bytes + name.len() + meta.1.len()
+    }
+    // S3 caps user metadata at 2 KB total; enforce it here so a
+    // request the server would reject (or a local sidecar would
+    // have to store) never gets built.
+    if metadata_bytes > 2048 {
+        return .Err("metadata exceeds 2048 bytes total")
+    }
+    if !options.storage_class.is_empty() {
+        let known = [
+            "STANDARD", "REDUCED_REDUNDANCY", "STANDARD_IA",
+            "ONEZONE_IA", "INTELLIGENT_TIERING", "GLACIER",
+            "DEEP_ARCHIVE", "OUTPOSTS", "GLACIER_IR", "SNOW",
+            "EXPRESS_ONEZONE",
+        ]
+        let found = false
+        for klass in known {
+            if options.storage_class == klass { found = true }
+        }
+        if !found {
+            return .Err("unknown storage_class: ${options.storage_class}")
+        }
+    }
+    if options.cache_control.len() > 1024 ||
+       !is_printable_ascii(options.cache_control, true) {
+        return .Err("cache_control is invalid")
+    }
+    let disposition = match validate_content_disposition(
+        options.content_disposition,
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let declared = trim(options.content_type)
+    if !declared.is_empty() {
+        match validate_content_type(declared) {
+            .Ok(_) => {}
+            .Err(m) => return .Err(m),
+        }
+    }
+    let active = body_looks_active(body) ||
+        (!declared.is_empty() && is_active_content_type(declared)) ||
+        (declared.is_empty() &&
+            is_active_content_type(guess_content_type(key)))
+    if active && !options.allow_active_content {
+        return .Ok(ResolvedPut {
+            content_type: "application/octet-stream",
+            content_disposition: "attachment",
+        })
+    }
+    let content_type = if declared.is_empty() {
+        if options.allow_active_content {
+            guess_content_type(key)
+        } else {
+            safe_guess_content_type(key)
+        }
+    } else {
+        declared.clone()
+    }
+    .Ok(ResolvedPut {
+        content_type,
+        content_disposition: disposition,
+    })
 }
 
 // ---------- signed request builders ----------
@@ -516,6 +1975,10 @@ fn build_signed(
     now_epoch: u64,
 ) -> Result<Request, str> {
     match validate_config(config) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    match validate_epoch(now_epoch) {
         .Ok(_) => {}
         .Err(m) => return .Err(m),
     }
@@ -534,8 +1997,10 @@ fn build_signed(
         headers.push(("x-amz-security-token", config.session_token.clone()))
     }
     for h in extra_headers {
-        if has_bad_header_chars(h.0) || has_bad_header_chars(h.1) {
-            return .Err("header contains CR/LF: ${h.0}")
+        if h.0.is_empty() || has_control_chars(h.0) ||
+           h.0.contains(" ") || h.0.contains(":") ||
+           has_control_chars(h.1) {
+            return .Err("header is invalid: ${h.0}")
         }
         headers.push(h.clone())
     }
@@ -580,9 +2045,18 @@ pub fn build_put(
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
+    let resolved = match resolve_put_options(
+        key, body, options, config.max_object_bytes,
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
     let headers = Vec.new<(str, str)>()
-    if !options.content_type.is_empty() {
-        headers.push(("content-type", options.content_type.clone()))
+    headers.push(("content-type", resolved.content_type.clone()))
+    if !resolved.content_disposition.is_empty() {
+        headers.push((
+            "content-disposition", resolved.content_disposition.clone(),
+        ))
     }
     if !options.cache_control.is_empty() {
         headers.push(("cache-control", options.cache_control.clone()))
@@ -592,9 +2066,6 @@ pub fn build_put(
     }
     for meta in options.metadata {
         let name = lower(trim(meta.0))
-        if name.is_empty() || name.contains(" ") || name.contains(":") {
-            return .Err("invalid metadata name: ${meta.0}")
-        }
         headers.push(("x-amz-meta-${name}", meta.1.clone()))
     }
     build_signed(config, "PUT", full, [], headers, body, now_epoch)
@@ -608,7 +2079,10 @@ pub fn build_get(config: Config, key: str, now_epoch: u64) -> Result<Request, st
     build_signed(config, "GET", full, [], [], [], now_epoch)
 }
 
-// Ranged GET; start/end are inclusive byte offsets, end < 0 means open.
+// Ranged GET; start/end are inclusive byte offsets, end < 0 means
+// open. A reversed range and offsets beyond the largest S3 object
+// (5 TiB) are refused instead of building a request no server can
+// satisfy.
 pub fn build_get_range(
     config: Config,
     key: str,
@@ -619,6 +2093,17 @@ pub fn build_get_range(
     let full = match validated_full_key(config, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
+    }
+    if start > 5497558138880 {
+        return .Err("range start exceeds the maximum object size")
+    }
+    if end >= 0 {
+        if end.to_u64() < start {
+            return .Err("range end is before range start")
+        }
+        if end.to_u64() > 5497558138880 {
+            return .Err("range end exceeds the maximum object size")
+        }
     }
     let range = if end < 0 { "bytes=${start}-" } else { "bytes=${start}-${end}" }
     build_signed(
@@ -672,9 +2157,22 @@ pub fn build_list(
     }
     if effective.len() > 1024 { return .Err("prefix exceeds 1024 bytes") }
     if !effective.is_empty() { pairs.push(("prefix", effective)) }
+    if delimiter.len() > 64 || has_control_chars(delimiter) {
+        return .Err("delimiter is invalid")
+    }
     if !delimiter.is_empty() { pairs.push(("delimiter", delimiter.clone())) }
+    if continuation_token.len() > 4096 ||
+       has_control_chars(continuation_token) {
+        return .Err("continuation token is invalid")
+    }
     if !continuation_token.is_empty() {
         pairs.push(("continuation-token", continuation_token.clone()))
+    }
+    // S3 caps a page at 1000 keys; asking for more is a caller bug
+    // that would otherwise silently return a different page size
+    // than the caller planned for.
+    if max_keys > MAX_LIST_OBJECTS {
+        return .Err("max_keys exceeds 1000")
     }
     if max_keys > 0 { pairs.push(("max-keys", "${max_keys}")) }
     build_signed(config, "GET", "", pairs, [], [], now_epoch)
@@ -682,16 +2180,20 @@ pub fn build_list(
 
 // ---------- presigned URLs ----------
 
-// Query-string SigV4 with UNSIGNED-PAYLOAD and host as the only signed
-// header. expires_seconds must be 1..604800 (seven days).
-pub fn presign(
+fn presign_internal(
     config: Config,
     method: str,
     key: str,
     expires_seconds: u64,
     now_epoch: u64,
+    extra_query: Vec<(str, str)>,
+    extra_signed_headers: Vec<(str, str)>,
 ) -> Result<str, str> {
     match validate_config(config) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    match validate_epoch(now_epoch) {
         .Ok(_) => {}
         .Err(m) => return .Err(m),
     }
@@ -702,9 +2204,8 @@ pub fn presign(
     if expires_seconds == 0 || expires_seconds > 604800 {
         return .Err("expires_seconds must be between 1 and 604800")
     }
-    let upper_method = method.clone()
-    if upper_method != "GET" && upper_method != "PUT" &&
-       upper_method != "HEAD" && upper_method != "DELETE" {
+    if method != "GET" && method != "PUT" &&
+       method != "HEAD" && method != "DELETE" {
         return .Err("presign method must be GET, PUT, HEAD, or DELETE")
     }
     let (scheme, host, path) = match host_and_path(config, full) {
@@ -714,22 +2215,61 @@ pub fn presign(
     let amz = amz_date(now_epoch)
     let stamp = date_stamp(now_epoch)
     let scope = credential_scope(stamp, config.region_name, "s3")
+    let signed_headers = Vec.new<(str, str)>()
+    signed_headers.push(("host", host.clone()))
+    for h in extra_signed_headers { signed_headers.push(h.clone()) }
+    // The signed-headers list in the query must be the canonical
+    // (lowercase, sorted) name list; derive it from the same
+    // canonicalization that builds the canonical request so the
+    // two can never drift apart.
+    let (_block, signed_names) = canonical_headers(signed_headers)
     let pairs = Vec.new<(str, str)>()
     pairs.push(("X-Amz-Algorithm", "AWS4-HMAC-SHA256"))
     pairs.push(("X-Amz-Credential", "${config.access_key}/${scope}"))
     pairs.push(("X-Amz-Date", amz.clone()))
     pairs.push(("X-Amz-Expires", "${expires_seconds}"))
-    pairs.push(("X-Amz-SignedHeaders", "host"))
+    pairs.push(("X-Amz-SignedHeaders", signed_names))
     if !config.session_token.is_empty() {
         pairs.push(("X-Amz-Security-Token", config.session_token.clone()))
     }
+    for p in extra_query { pairs.push(p.clone()) }
     let query = canonical_query(pairs)
     let (canonical, _signed) = canonical_request(
-        upper_method, path, query, [("host", host.clone())], UNSIGNED_PAYLOAD,
+        method, path, query, signed_headers, UNSIGNED_PAYLOAD,
     )
     let to_sign = string_to_sign(amz, scope, canonical)
     let signature = sigv4_signature(config.secret_key, stamp, config.region_name, "s3", to_sign)
     .Ok("${scheme}://${host}${path}?${query}&X-Amz-Signature=${signature}")
+}
+
+// Query-string SigV4 with UNSIGNED-PAYLOAD and host as the only
+// signed header. expires_seconds must be 1..604800 (seven days),
+// except PUT, which is capped at MAX_PRESIGN_PUT_SECONDS: an
+// unbounded presigned PUT is a bearer capability to upload any
+// size and type, repeatedly, until expiry. Prefer
+// presign_put_limited or presign_post_upload for user uploads,
+// use a server-generated one-time key, and verify size/type/
+// checksum before promoting the object. There is no per-URL
+// revocation; short expiry and narrowly scoped temporary
+// credentials are the mitigation.
+pub fn presign(
+    config: Config,
+    method: str,
+    key: str,
+    expires_seconds: u64,
+    now_epoch: u64,
+) -> Result<str, str> {
+    if method == "PUT" && expires_seconds > MAX_PRESIGN_PUT_SECONDS {
+        return .Err(
+            "unbounded presigned PUT expires_seconds must be at most ${MAX_PRESIGN_PUT_SECONDS}; use presign_put_limited or presign_post_upload",
+        )
+    }
+    if method == "DELETE" && expires_seconds > MAX_PRESIGN_DELETE_SECONDS {
+        return .Err(
+            "presigned DELETE expires_seconds must be at most ${MAX_PRESIGN_DELETE_SECONDS}",
+        )
+    }
+    presign_internal(config, method, key, expires_seconds, now_epoch, [], [])
 }
 
 pub fn presign_get(
@@ -741,6 +2281,34 @@ pub fn presign_get(
     presign(config, "GET", key, expires_seconds, now_epoch)
 }
 
+// Presigned GET that forces a download: the signed
+// response-content-disposition/-type overrides make the server
+// serve the object as an attachment of octet-stream, so a stored
+// HTML/SVG object cannot render inline on the serving origin.
+pub fn presign_get_download(
+    config: Config,
+    key: str,
+    expires_seconds: u64,
+    now_epoch: u64,
+    filename: str,
+) -> Result<str, str> {
+    if filename.is_empty() || filename.len() > 255 ||
+       filename.contains("\"") || filename.contains("/") ||
+       filename.contains("\\") || has_control_chars(filename) ||
+       has_unsafe_display_chars(filename) {
+        return .Err("filename is invalid")
+    }
+    presign_internal(
+        config, "GET", key, expires_seconds, now_epoch,
+        [
+            ("response-content-disposition",
+                "attachment; filename=\"${filename}\""),
+            ("response-content-type", "application/octet-stream"),
+        ],
+        [],
+    )
+}
+
 pub fn presign_put(
     config: Config,
     key: str,
@@ -750,97 +2318,784 @@ pub fn presign_put(
     presign(config, "PUT", key, expires_seconds, now_epoch)
 }
 
+// Bounded presigned PUT: content-length and content-type are
+// signed headers, so the server rejects any upload that does not
+// send exactly PresignedPut.headers. content_length must fit the
+// config's max_object_bytes cap, active content types are
+// refused, and expiry is capped at
+// MAX_PRESIGN_BOUNDED_PUT_SECONDS. Replay within the window can
+// still overwrite the same key with the same size/type, so use a
+// one-time server-generated key and verify before promoting.
+pub fn presign_put_limited(
+    config: Config,
+    key: str,
+    expires_seconds: u64,
+    now_epoch: u64,
+    content_type: str,
+    content_length: u64,
+) -> Result<PresignedPut, str> {
+    if expires_seconds > MAX_PRESIGN_BOUNDED_PUT_SECONDS {
+        return .Err(
+            "expires_seconds must be at most ${MAX_PRESIGN_BOUNDED_PUT_SECONDS} for presigned PUT",
+        )
+    }
+    let content_type = match validate_content_type(content_type) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if is_active_content_type(content_type) {
+        return .Err("active content types cannot be presigned for upload")
+    }
+    if config.max_object_bytes > 0 &&
+       content_length > config.max_object_bytes {
+        return .Err(
+            "content_length exceeds max_object_bytes (${config.max_object_bytes})",
+        )
+    }
+    let headers: Vec<(str, str)> = [
+        ("content-length", "${content_length}"),
+        ("content-type", content_type.clone()),
+    ]
+    let url = match presign_internal(
+        config, "PUT", key, expires_seconds, now_epoch, [], headers,
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    .Ok(PresignedPut {
+        url,
+        headers,
+        content_type: content_type.clone(),
+        content_length,
+    })
+}
+
+// Bounded presigned POST upload. The signed policy enforces the
+// bucket, the exact (prefixed) key, the exact content type, and
+// min_bytes..max_bytes on the server; max_bytes must fit the
+// config cap and active content types are refused. POST the
+// fields as multipart/form-data in order, file part last.
+pub fn presign_post_upload(
+    config: Config,
+    key: str,
+    expires_seconds: u64,
+    now_epoch: u64,
+    min_bytes: u64,
+    max_bytes: u64,
+    content_type: str,
+) -> Result<PostUpload, str> {
+    match validate_config(config) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    match validate_epoch(now_epoch) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    if expires_seconds == 0 ||
+       expires_seconds > MAX_PRESIGN_BOUNDED_PUT_SECONDS {
+        return .Err(
+            "expires_seconds must be between 1 and ${MAX_PRESIGN_BOUNDED_PUT_SECONDS} for presigned POST",
+        )
+    }
+    match validate_epoch(now_epoch + expires_seconds) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    if min_bytes > max_bytes {
+        return .Err("min_bytes exceeds max_bytes")
+    }
+    if config.max_object_bytes > 0 && max_bytes > config.max_object_bytes {
+        return .Err(
+            "max_bytes exceeds max_object_bytes (${config.max_object_bytes})",
+        )
+    }
+    let content_type = match validate_content_type(content_type) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if is_active_content_type(content_type) {
+        return .Err("active content types cannot be presigned for upload")
+    }
+    let full = match validated_full_key(config, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let (scheme, host, path) = match host_and_path(config, "") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let amz = amz_date(now_epoch)
+    let stamp = date_stamp(now_epoch)
+    let scope = credential_scope(stamp, config.region_name, "s3")
+    let credential = "${config.access_key}/${scope}"
+    let token_condition = if config.session_token.is_empty() {
+        ""
+    } else {
+        ",{\"x-amz-security-token\":\"${json_escape(config.session_token)}\"}"
+    }
+    let policy = "{\"expiration\":\"${iso8601_utc(now_epoch + expires_seconds)}\",\"conditions\":[{\"bucket\":\"${json_escape(config.bucket)}\"},{\"key\":\"${json_escape(full)}\"},[\"content-length-range\",${min_bytes},${max_bytes}],{\"Content-Type\":\"${json_escape(content_type)}\"},{\"x-amz-algorithm\":\"AWS4-HMAC-SHA256\"},{\"x-amz-credential\":\"${json_escape(credential)}\"},{\"x-amz-date\":\"${amz}\"}${token_condition}]}"
+    let policy_b64 = base64_encode(bytes_of(policy))
+    let signature = hex_encode(hmac_sha256(
+        signing_key(config.secret_key, stamp, config.region_name, "s3"),
+        bytes_of(policy_b64),
+    ))
+    let fields = Vec.new<(str, str)>()
+    fields.push(("key", full.clone()))
+    fields.push(("Content-Type", content_type.clone()))
+    if !config.session_token.is_empty() {
+        fields.push(("x-amz-security-token", config.session_token.clone()))
+    }
+    fields.push(("policy", policy_b64.clone()))
+    fields.push(("x-amz-algorithm", "AWS4-HMAC-SHA256"))
+    fields.push(("x-amz-credential", credential))
+    fields.push(("x-amz-date", amz))
+    fields.push(("x-amz-signature", signature))
+    .Ok(PostUpload {
+        url: "${scheme}://${host}${path}",
+        fields,
+        policy: policy_b64,
+    })
+}
+
 // ---------- response parsing ----------
+//
+// The list/error parsers are deliberately small and bounded: the
+// input is capped (MAX_LIST_XML_BYTES), the number of objects and
+// common prefixes is capped at the S3 page maximum, every field
+// is length-capped, DOCTYPE/ENTITY declarations are refused
+// outright (no DTD means no XXE or entity-expansion surface), and
+// scanning is cursor-based so a hostile or broken endpoint cannot
+// turn a large body into quadratic copying. CDATA values and
+// numeric character references are decoded.
 
+fn push_utf8(mut buf: std.bytes.Bytes, code: u64) {
+    if code < 128 {
+        buf.push_byte(code.to_u8())
+    } else if code < 2048 {
+        buf.push_byte((192 + code / 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    } else if code < 65536 {
+        buf.push_byte((224 + code / 4096).to_u8())
+        buf.push_byte((128 + (code / 64) % 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    } else {
+        buf.push_byte((240 + code / 262144).to_u8())
+        buf.push_byte((128 + (code / 4096) % 64).to_u8())
+        buf.push_byte((128 + (code / 64) % 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    }
+}
+
+// Single-pass entity decoding: named entities plus decimal/hex
+// numeric references. Unknown or malformed entities are left
+// literal; decoding never recurses, so "&amp;lt;" stays "&lt;".
 pub fn xml_unescape(s: str) -> str {
-    let out = s.replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&quot;", "\"").replace("&apos;", "'")
-    out.replace("&amp;", "&")
-}
-
-fn xml_tag(block: str, tag: str) -> str {
-    let open = "<${tag}>"
-    let close = "</${tag}>"
-    let start = try block.find(open)
-    let from = match start {
-        .Ok(at) => at + open.len(),
-        .Err(_) => return "",
-    }
-    let rest = block[from..block.len()]
-    let end = try rest.find(close)
-    match end {
-        .Ok(at) => xml_unescape(rest[0..at].clone()),
-        .Err(_) => "",
-    }
-}
-
-fn parse_u64_or_zero(s: str) -> u64 {
-    let r: Option<u64> = try std.num.parse_u64(trim(s))
-    r ?? 0
-}
-
-// Parse a ListObjects V2 XML body. Unknown elements are ignored, so
-// provider extensions do not break listing.
-pub fn parse_list_xml(xml: str) -> ListResult {
-    let result = ListResult {}
-    let rest = xml.clone()
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
     loop {
-        let start = try rest.find("<Contents>")
-        let at = match start {
-            .Ok(v) => v,
-            .Err(_) => break,
+        if i >= s.len() { break }
+        if s.byte(i) != 38 {
+            buf.push_byte(s.byte(i))
+            i = i + 1
+            continue
         }
-        let tail = rest[at..rest.len()]
-        let end = try tail.find("</Contents>")
-        let block = match end {
-            .Ok(v) => tail[0..v].clone(),
-            .Err(_) => break,
+        // Bounded scan for the closing ";": an entity is at most
+        // 12 bytes, so searching the whole tail for each "&"
+        // would turn a value full of bare ampersands into
+        // quadratic work (the input cap alone does not prevent
+        // that: 30k bare "&" took seconds before this bound).
+        let semi: i64 = -1
+        let scan = i + 1
+        loop {
+            if scan >= s.len() || scan > i + 12 { break }
+            if s.byte(scan) == 59 { semi = scan.to_i64(); break }
+            scan = scan + 1
+        }
+        if semi < 0 {
+            buf.push_byte(38)
+            i = i + 1
+            continue
+        }
+        let entity = s[i + 1..semi.to_u64()].clone()
+        let decoded = decode_entity(entity)
+        if decoded < 0 {
+            buf.push_byte(38)
+            i = i + 1
+            continue
+        }
+        push_utf8(mut buf, decoded.to_u64())
+        i = semi.to_u64() + 1
+    }
+    buf.to_str() ?? ""
+}
+
+fn decode_entity(entity: str) -> i64 {
+    if entity == "lt" { return 60 }
+    if entity == "gt" { return 62 }
+    if entity == "quot" { return 34 }
+    if entity == "apos" { return 39 }
+    if entity == "amp" { return 38 }
+    if entity.starts_with("#x") || entity.starts_with("#X") {
+        let digits = entity[2..entity.len()].clone()
+        if digits.is_empty() || digits.len() > 6 { return -1 }
+        let value: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= digits.len() { break }
+            let b = digits.byte(i)
+            let digit = if is_digit(b) { (b - 48).to_u64() }
+                else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+                else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+                else { return -1 }
+            value = value * 16 + digit
+            i = i + 1
+        }
+        return valid_codepoint(value)
+    }
+    if entity.starts_with("#") {
+        let digits = entity[1..entity.len()].clone()
+        if digits.is_empty() || digits.len() > 7 { return -1 }
+        let value: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= digits.len() { break }
+            let b = digits.byte(i)
+            if !is_digit(b) { return -1 }
+            value = value * 10 + (b - 48).to_u64()
+            i = i + 1
+        }
+        return valid_codepoint(value)
+    }
+    -1
+}
+
+fn valid_codepoint(value: u64) -> i64 {
+    // XML 1.0 character range, minus the codepoints that are
+    // display/log injection when a decoded key or token is
+    // printed: C0/C1 controls (tab/LF/CR excepted), DEL, bidi
+    // overrides/isolates, and the BOM/noncharacters. A reference
+    // to one is left literal instead of decoded.
+    if value == 0 || value > 1114111 ||
+       (value >= 55296 && value <= 57343) ||
+       (value < 32 && value != 9 && value != 10 && value != 13) ||
+       (value >= 127 && value <= 159) ||
+       (value >= 8234 && value <= 8238) ||
+       (value >= 8294 && value <= 8297) ||
+       value == 65279 || value == 65534 || value == 65535 {
+        -1
+    } else {
+        value.to_i64()
+    }
+}
+
+// Raw control or bidi/zero-width characters in a parsed field:
+// the same display/log injection the entity rules refuse,
+// arriving unescaped.
+fn has_unsafe_display_chars(s: str) -> bool {
+    has_control_chars(s) ||
+        s.contains("\u{202a}") || s.contains("\u{202b}") ||
+        s.contains("\u{202c}") || s.contains("\u{202d}") ||
+        s.contains("\u{202e}") || s.contains("\u{2066}") ||
+        s.contains("\u{2067}") || s.contains("\u{2068}") ||
+        s.contains("\u{2069}") || s.contains("\u{feff}") ||
+        s.contains("\u{200b}") || s.contains("\u{200c}") ||
+        s.contains("\u{200d}") || s.contains("\u{200e}") ||
+        s.contains("\u{200f}") || s.contains("\u{2060}") ||
+        s.contains("\u{ad}")
+}
+
+// Byte-cursor substring search; -1 when absent. Unlike repeated
+// find-on-slice, this never copies the unscanned tail.
+fn find_from(s: str, needle: str, start: u64) -> i64 {
+    if needle.is_empty() || s.len() < needle.len() { return -1 }
+    let last = s.len() - needle.len()
+    let i = start
+    loop {
+        if i > last { return -1 }
+        if s.byte(i) == needle.byte(0) {
+            let matched = true
+            let j: u64 = 1
+            loop {
+                if j >= needle.len() { break }
+                if s.byte(i + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+                j = j + 1
+            }
+            if matched { return i.to_i64() }
+        }
+        i = i + 1
+    }
+}
+
+
+// Prefix test at a cursor without slicing (and copying) the
+// unscanned tail: slicing per "<" would be quadratic on a
+// tag-dense hostile body.
+fn xml_starts_with_at(xml: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > xml.len() { return false }
+    let j: u64 = 0
+    loop {
+        if j >= needle.len() { return true }
+        if xml.byte(at + j) != needle.byte(j) { return false }
+        j = j + 1
+    }
+}
+
+// One closed element from the bounded parser below: local name,
+// parent local name ("" at the root), the parent element's
+// instance id, its own instance id, and its direct text
+// (entity-decoded, CDATA literal). Parent + instance ids are
+// what make phantom elements impossible: a "<Contents>" inside
+// a comment or a CDATA key is text, never an element, and a
+// field only counts inside the exact Contents/CommonPrefixes
+// instance that owns it, so a NextContinuationToken smuggled
+// inside an object key cannot forge pagination state.
+struct XmlElement {
+    name: str = "",
+    parent: str = "",
+    parent_id: u64 = 0,
+    id: u64 = 0,
+    text: str = "",
+    // A field element with nested elements is malformed S3
+    // output; its direct text must not be silently mangled
+    // into a key/token by dropping the nested part.
+    has_children: bool = false,
+}
+
+fn xml_local_name(tag: str) -> str {
+    let colon = try tag.find(":")
+    match colon {
+        .Ok(at) => tag[at + 1..tag.len()].clone(),
+        .Err(_) => tag.clone(),
+    }
+}
+
+// Bounded stack parser for S3 response XML. Not a general XML
+// parser: elements, attributes (skipped, quote-aware), text,
+// CDATA, comments, and processing instructions; any other
+// "<!" declaration (DOCTYPE/ENTITY/...) is refused, so there
+// is no DTD, XXE, or entity-expansion surface at all. Element
+// count, depth, and per-element direct text are capped, tags
+// must nest correctly, and scanning is a single cursor pass.
+fn parse_xml_elements(xml: str) -> Result<Vec<XmlElement>, str> {
+    let elements = Vec.new<XmlElement>()
+    let stack_names = Vec.new<str>()
+    let stack_ids = Vec.new<u64>()
+    let stack_texts = Vec.new<str>()
+    let stack_has_child = Vec.new<bool>()
+    let stack_overflow = Vec.new<bool>()
+    let next_id: u64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= xml.len() { break }
+        if xml.byte(i) != 60 {
+            // Text run up to the next markup.
+            let start = i
+            loop {
+                if i >= xml.len() || xml.byte(i) == 60 { break }
+                i = i + 1
+            }
+            if !stack_texts.is_empty() {
+                let top = stack_texts.len() - 1
+                let decoded = xml_unescape(xml[start..i].clone())
+                // Container whitespace (pretty-printed listings)
+                // is not field text: cap accumulation, remember
+                // overflow, and only refuse at close if the
+                // element turned out to be a leaf.
+                if stack_texts[top].len() + decoded.len() > 16384 {
+                    stack_overflow[top] = true
+                } else {
+                    stack_texts[top] = "${stack_texts[top]}${decoded}"
+                }
+            }
+            continue
+        }
+        if xml_starts_with_at(xml, i, "<!--") {
+            let end = find_from(xml, "-->", i + 4)
+            if end < 0 { return .Err("XML comment is unclosed") }
+            i = end.to_u64() + 3
+            continue
+        }
+        if xml_starts_with_at(xml, i, "<![CDATA[") {
+            let end = find_from(xml, "]]>", i + 9)
+            if end < 0 { return .Err("XML CDATA section is unclosed") }
+            if !stack_texts.is_empty() {
+                let top = stack_texts.len() - 1
+                let literal = xml[i + 9..end.to_u64()].clone()
+                if stack_texts[top].len() + literal.len() > 16384 {
+                    stack_overflow[top] = true
+                } else {
+                    stack_texts[top] = "${stack_texts[top]}${literal}"
+                }
+            }
+            i = end.to_u64() + 3
+            continue
+        }
+        if xml_starts_with_at(xml, i, "<!") {
+            return .Err("XML must not contain a DTD or declaration")
+        }
+        if xml_starts_with_at(xml, i, "<?") {
+            let end = find_from(xml, "?>", i + 2)
+            if end < 0 {
+                return .Err("XML processing instruction is unclosed")
+            }
+            i = end.to_u64() + 2
+            continue
+        }
+        if xml_starts_with_at(xml, i, "</") {
+            let end = find_from(xml, ">", i + 2)
+            if end < 0 { return .Err("XML closing tag is unclosed") }
+            let name = xml_local_name(
+                trim(xml[i + 2..end.to_u64()].clone()),
+            )
+            if stack_names.is_empty() ||
+               stack_names[stack_names.len() - 1] != name {
+                return .Err("XML tags do not nest correctly")
+            }
+            let text = stack_texts[stack_texts.len() - 1].clone()
+            let id = stack_ids[stack_ids.len() - 1]
+            let has_children =
+                stack_has_child[stack_has_child.len() - 1]
+            let overflow = stack_overflow[stack_overflow.len() - 1]
+            if overflow && !has_children {
+                return .Err("XML element text is too long")
+            }
+            let _ = try stack_names.pop()
+            let _ = try stack_ids.pop()
+            let _ = try stack_texts.pop()
+            let _ = try stack_has_child.pop()
+            let _ = try stack_overflow.pop()
+            let parent = if stack_names.is_empty() {
+                ""
+            } else {
+                stack_names[stack_names.len() - 1].clone()
+            }
+            let parent_id = if stack_ids.is_empty() {
+                0
+            } else {
+                stack_ids[stack_ids.len() - 1]
+            }
+            elements.push(XmlElement {
+                name, parent, parent_id, id, text, has_children,
+            })
+            i = end.to_u64() + 1
+            continue
+        }
+        // Opening or self-closing tag: name, then attributes
+        // skipped with quote awareness so a ">" inside an
+        // attribute value cannot end the tag early.
+        let name_start = i + 1
+        let j = name_start
+        loop {
+            if j >= xml.len() { break }
+            let b = xml.byte(j)
+            if !is_alnum(b) && b != 95 && b != 45 && b != 46 && b != 58 {
+                break
+            }
+            j = j + 1
+        }
+        if j == name_start { return .Err("XML tag is invalid") }
+        let name = xml_local_name(xml[name_start..j].clone())
+        let quote: u8 = 0
+        let self_closing = false
+        let closed = false
+        loop {
+            if j >= xml.len() { break }
+            let b = xml.byte(j)
+            if quote != 0 {
+                if b == quote { quote = 0 }
+            } else if b == 34 || b == 39 {
+                quote = b
+            } else if b == 62 {
+                closed = true
+                break
+            } else if b == 47 && j + 1 < xml.len() &&
+                      xml.byte(j + 1) == 62 {
+                self_closing = true
+                closed = true
+                j = j + 1
+                break
+            }
+            j = j + 1
+        }
+        if !closed { return .Err("XML tag is unclosed") }
+        if elements.len() + stack_names.len() >= 30000 {
+            return .Err("XML contains too many elements")
+        }
+        let id = next_id
+        next_id = next_id + 1
+        if !stack_has_child.is_empty() {
+            let top = stack_has_child.len() - 1
+            stack_has_child[top] = true
+        }
+        if self_closing {
+            let parent = if stack_names.is_empty() {
+                ""
+            } else {
+                stack_names[stack_names.len() - 1].clone()
+            }
+            let parent_id = if stack_ids.is_empty() {
+                0
+            } else {
+                stack_ids[stack_ids.len() - 1]
+            }
+            elements.push(XmlElement {
+                name, parent, parent_id, id, text: "",
+                has_children: false,
+            })
+        } else {
+            if stack_names.len() >= 16 {
+                return .Err("XML nesting is too deep")
+            }
+            stack_names.push(name)
+            stack_ids.push(id)
+            stack_texts.push("")
+            stack_has_child.push(false)
+            stack_overflow.push(false)
+        }
+        i = j + 1
+    }
+    if !stack_names.is_empty() {
+        return .Err("XML has unclosed elements")
+    }
+    .Ok(elements)
+}
+
+// Direct-child field text of one element instance; duplicate
+// fields are an error, never first-wins ambiguity.
+fn xml_child_field(
+    elements: Vec<XmlElement>,
+    parent_id: u64,
+    name: str,
+) -> Result<str, str> {
+    let found = ""
+    let seen = false
+    for el in elements {
+        if el.parent_id == parent_id && el.name == name {
+            if el.has_children {
+                return .Err("XML field ${name} contains nested elements")
+            }
+            if seen {
+                return .Err("XML contains a duplicate ${name} field")
+            }
+            seen = true
+            found = el.text.clone()
+        }
+    }
+    .Ok(found)
+}
+
+fn parse_size_strict(s: str) -> Result<u64, str> {
+    let text = trim(s)
+    if text.is_empty() { return .Ok(0) }
+    if text.len() > 19 { return .Err("list XML size is invalid") }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if !is_digit(b) { return .Err("list XML size is invalid") }
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+// Parse a ListObjects V2 XML body with hard bounds. Unknown
+// elements are ignored, so provider extensions do not break
+// listing; oversize input, too many entries, overlong or
+// control-bearing fields, DTD declarations, duplicate fields,
+// and malformed nesting are errors, never a silently partial
+// listing. Only Contents/CommonPrefixes directly under the
+// ListBucketResult root (or a bare fragment) count as entries.
+pub fn parse_list_xml_checked(xml: str) -> Result<ListResult, str> {
+    if xml.len() > MAX_LIST_XML_BYTES {
+        return .Err("list XML exceeds ${MAX_LIST_XML_BYTES} bytes")
+    }
+    let elements = match parse_xml_elements(xml) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let result = ListResult {}
+    for el in elements {
+        if el.name != "Contents" ||
+           (el.parent != "ListBucketResult" && !el.parent.is_empty()) {
+            continue
+        }
+        if result.objects.len() >= MAX_LIST_OBJECTS {
+            return .Err("list XML contains too many objects")
+        }
+        let key = match xml_child_field(elements, el.id, "Key") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if key.is_empty() || key.len() > 1024 ||
+           has_unsafe_display_chars(key) {
+            return .Err("list XML object key is invalid")
+        }
+        let size_text = match xml_child_field(elements, el.id, "Size") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let size = match parse_size_strict(size_text) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let etag = match xml_child_field(elements, el.id, "ETag") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let last_modified = match xml_child_field(
+            elements, el.id, "LastModified",
+        ) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let storage_class = match xml_child_field(
+            elements, el.id, "StorageClass",
+        ) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if etag.len() > 256 || last_modified.len() > 64 ||
+           storage_class.len() > 64 ||
+           has_unsafe_display_chars(etag) ||
+           has_unsafe_display_chars(last_modified) ||
+           has_unsafe_display_chars(storage_class) {
+            return .Err("list XML object field is invalid")
         }
         result.objects.push(ObjectInfo {
-            key: xml_tag(block, "Key"),
-            size: parse_u64_or_zero(xml_tag(block, "Size")),
-            etag: xml_tag(block, "ETag"),
-            last_modified: xml_tag(block, "LastModified"),
-            storage_class: xml_tag(block, "StorageClass"),
+            key,
+            size,
+            etag,
+            last_modified,
+            storage_class,
         })
-        let advance = at + block.len() + 11
-        if advance >= rest.len() { break }
-        rest = rest[advance..rest.len()].clone()
     }
-    let rest2 = xml.clone()
-    loop {
-        let start = try rest2.find("<CommonPrefixes>")
-        let at = match start {
+    for el in elements {
+        if el.name != "CommonPrefixes" ||
+           (el.parent != "ListBucketResult" && !el.parent.is_empty()) {
+            continue
+        }
+        if result.common_prefixes.len() >= MAX_LIST_OBJECTS {
+            return .Err("list XML contains too many common prefixes")
+        }
+        let prefix = match xml_child_field(elements, el.id, "Prefix") {
             .Ok(v) => v,
-            .Err(_) => break,
+            .Err(m) => return .Err(m),
         }
-        let tail = rest2[at..rest2.len()]
-        let end = try tail.find("</CommonPrefixes>")
-        let block = match end {
-            .Ok(v) => tail[0..v].clone(),
-            .Err(_) => break,
+        if prefix.is_empty() || prefix.len() > 1024 ||
+           has_unsafe_display_chars(prefix) {
+            return .Err("list XML common prefix is invalid")
         }
-        result.common_prefixes.push(xml_tag(block, "Prefix"))
-        let advance = at + block.len() + 17
-        if advance >= rest2.len() { break }
-        rest2 = rest2[advance..rest2.len()].clone()
+        result.common_prefixes.push(prefix)
     }
-    result.is_truncated = xml_tag(xml, "IsTruncated") == "true"
-    result.next_token = xml_tag(xml, "NextContinuationToken")
-    result
+    // Truncation state only from direct children of the root:
+    // the same tag inside a Contents block is data, not state.
+    let truncated_text = ""
+    let token_text = ""
+    let seen_truncated = false
+    let seen_token = false
+    for el in elements {
+        if el.parent != "ListBucketResult" && !el.parent.is_empty() {
+            continue
+        }
+        if el.name == "IsTruncated" {
+            if el.has_children {
+                return .Err("list XML IsTruncated is invalid")
+            }
+            if seen_truncated {
+                return .Err("list XML contains duplicate IsTruncated")
+            }
+            seen_truncated = true
+            truncated_text = trim(el.text)
+        }
+        if el.name == "NextContinuationToken" {
+            if el.has_children {
+                return .Err("list XML continuation token is invalid")
+            }
+            if seen_token {
+                return .Err(
+                    "list XML contains duplicate NextContinuationToken",
+                )
+            }
+            seen_token = true
+            token_text = trim(el.text)
+        }
+    }
+    if truncated_text == "true" {
+        result.is_truncated = true
+    } else if truncated_text == "false" || truncated_text.is_empty() {
+        result.is_truncated = false
+    } else {
+        return .Err("list XML IsTruncated is invalid")
+    }
+    if token_text.len() > 4096 || has_unsafe_display_chars(token_text) {
+        return .Err("list XML continuation token is invalid")
+    }
+    if result.is_truncated && token_text.is_empty() {
+        return .Err("list XML is truncated but has no continuation token")
+    }
+    result.next_token = if result.is_truncated { token_text } else { "" }
+    .Ok(result)
 }
 
-// "Code: Message" from an S3 error XML body, or "" when it is not one.
+// Bounded legacy wrapper: a refused body yields an empty result
+// flagged truncated rather than a partial listing. Prefer
+// parse_list_xml_checked, which says why.
+pub fn parse_list_xml(xml: str) -> ListResult {
+    match parse_list_xml_checked(xml) {
+        .Ok(v) => v.clone(),
+        .Err(_) => ListResult { is_truncated: true },
+    }
+}
+
+// "Code: Message" from an S3 error XML body, or "" when it is not
+// one. Oversize bodies and DTDs are refused the same way, and
+// only Code/Message directly under the Error root count.
 pub fn parse_error_xml(xml: str) -> str {
-    let code = xml_tag(xml, "Code")
-    if code.is_empty() { return "" }
-    let message = xml_tag(xml, "Message")
+    if xml.len() > 65536 { return "" }
+    let elements = match parse_xml_elements(xml) {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    let code = ""
+    let message = ""
+    let seen_code = false
+    let seen_message = false
+    for el in elements {
+        if el.parent != "Error" && !el.parent.is_empty() { continue }
+        if el.name == "Code" {
+            if seen_code || el.has_children { return "" }
+            seen_code = true
+            code = el.text.clone()
+        }
+        if el.name == "Message" {
+            if seen_message || el.has_children { return "" }
+            seen_message = true
+            message = el.text.clone()
+        }
+    }
+    if code.is_empty() || code.len() > 256 ||
+       has_unsafe_display_chars(code) {
+        return ""
+    }
+    if message.len() > 4096 || has_unsafe_display_chars(message) {
+        return code
+    }
     if message.is_empty() { code } else { "${code}: ${message}" }
 }
 
+
 pub fn guess_content_type(key: str) -> str {
     let k = lower(key)
-    if k.ends_with(".html") { "text/html" }
+    if k.ends_with(".html") || k.ends_with(".htm") ||
+       k.ends_with(".shtml") { "text/html" }
+    else if k.ends_with(".xhtml") { "application/xhtml+xml" }
+    else if k.ends_with(".mjs") { "text/javascript" }
     else if k.ends_with(".css") { "text/css" }
     else if k.ends_with(".js") { "text/javascript" }
     else if k.ends_with(".json") { "application/json" }
@@ -880,6 +3135,32 @@ pub fn guess_content_type(key: str) -> str {
 pub struct LocalStore {
     pub root: str = "",
     pub prefix: str = "",
+    // Per-object cap for put and get (0 disables, explicit
+    // opt-out). get refuses an on-disk file larger than this
+    // instead of reading it whole into memory.
+    pub max_object_bytes: u64 = DEFAULT_MAX_OBJECT_BYTES,
+    // Tenant quota under root+prefix: total stored bytes and
+    // object count. 0 means no quota of that kind. Checked before
+    // the write (replacing an object credits its old size) under
+    // an exclusive advisory lock on the tenant base, held across
+    // check + stage + rename, so concurrent puts (including
+    // replace races on one key) cannot both spend the same
+    // headroom. Writers that bypass this driver are not bound.
+    pub max_total_bytes: u64 = 0,
+    pub max_objects: u64 = 0,
+    // When set (at least 16 characters), list_objects_page
+    // continuation tokens are HMAC-signed and bound to the
+    // prefix + delimiter + entry they were minted for: a forged,
+    // edited, or cross-prefix token is refused instead of
+    // silently skipping entries. Empty keeps the legacy
+    // plaintext last-key token, which is only ever compared,
+    // never used as a path, but is forgeable by construction.
+    pub page_token_secret: str = "",
+    // Listing bound: list_objects fails explicitly past this many
+    // objects instead of returning a silently partial listing.
+    // Use list_objects_page to page through larger stores (the
+    // scan itself is still bounded by this cap).
+    pub max_list_objects: u64 = 10000,
 }
 
 pub fn local_store(root: str) -> LocalStore {
@@ -895,6 +3176,16 @@ fn validate_local_key(key: str) -> Result<str, str> {
     // local key must name a file, so reject it here.
     if checked.ends_with("/") {
         return .Err("key must not contain empty segments")
+    }
+    // ".bloodstack-*" names are driver-internal (atomic-put
+    // staging files, the quota lock sentinel); reserving the
+    // prefix keeps them out of listings without ever hiding a
+    // real object.
+    for segment in checked.split("/") {
+        if segment.starts_with(".bloodstack-") ||
+           segment.starts_with("..bloodstack-") {
+            return .Err("key uses a reserved name")
+        }
     }
     .Ok(checked)
 }
@@ -919,17 +3210,43 @@ fn join_path(base: str, rel: str) -> str {
     else { "${base}/${rel}" }
 }
 
-// Validated prefix + key, relative to the root.
+// The store prefix is held to the reserved-name rule too: a
+// ".bloodstack-*" prefix would hide a whole tenant tree from
+// the parent listing and collide with driver-internal names.
+fn validate_local_prefix(prefix: str) -> Result<str, str> {
+    let checked = match validate_prefix(prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    for segment in checked.split("/") {
+        if segment.starts_with(".bloodstack-") ||
+           segment.starts_with("..bloodstack-") {
+            return .Err("prefix uses a reserved name")
+        }
+    }
+    .Ok(checked)
+}
+
+// Validated prefix + key, relative to the root. The joined
+// length is capped like the S3 key limit: an object whose
+// prefix + key exceeds it would be written but never listed
+// (walk skips overlong relative paths).
 fn effective_rel(store: LocalStore, key: str) -> Result<str, str> {
     let checked = match validate_local_key(key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let prefix = match validate_prefix(store.prefix) {
+    let prefix = match validate_local_prefix(store.prefix) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    if prefix.is_empty() { .Ok(checked) } else { .Ok("${prefix}/${checked}") }
+    let joined = if prefix.is_empty() {
+        checked
+    } else {
+        "${prefix}/${checked}"
+    }
+    if joined.len() > 1024 { return .Err("key exceeds 1024 bytes") }
+    .Ok(joined)
 }
 
 // Lexical path only: validates root, prefix, and key, but does not
@@ -988,25 +3305,288 @@ fn checked_path(store: LocalStore, key: str) -> Result<str, str>
     checked_rel_path(store, rel, key)
 }
 
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+// Quota gate, run before any bytes are written so a refused put
+// leaves the previous object (and the store) untouched.
+fn LocalStore.check_quota(
+    store: LocalStore,
+    key: str,
+    body_len: u64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if store.max_total_bytes == 0 && store.max_objects == 0 {
+        return .Ok("ok")
+    }
+    let listing = match store.list_objects("", "") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let total: u64 = 0
+    let existing: u64 = 0
+    let found = false
+    for obj in listing.objects {
+        total = total + obj.size
+        if obj.key == key {
+            existing = obj.size
+            found = true
+        }
+    }
+    if store.max_objects > 0 && !found &&
+       listing.objects.len() + 1 > store.max_objects {
+        return .Err("object count quota exceeded (${store.max_objects})")
+    }
+    if store.max_total_bytes > 0 &&
+       total - existing + body_len > store.max_total_bytes {
+        return .Err("storage quota exceeded (${store.max_total_bytes} bytes)")
+    }
+    .Ok("ok")
+}
+
+// A held quota lock plus the sentinel identity it was taken
+// on. flock is per open-file-description, so unlinking and
+// recreating the sentinel name while the lock is held would
+// let the next writer lock a fresh inode and enter the
+// critical section concurrently; pinning dev/inode and
+// re-verifying it before the rename/remove and again before
+// release turns that swap into a refused operation instead
+// of a silent double-spend of quota headroom. The residual
+// window is a swap inside verify-to-rename by an attacker
+// who can already write inside the root (no
+// descriptor-relative rename exists in Fs); the post-check
+// still reports it rather than claiming the quota held.
+struct QuotaLock {
+    lock: std.sys.Fs.Lock,
+    sentinel: str = "",
+    dev: u64 = 0,
+    inode: u64 = 0,
+    inode_hi: u64 = 0,
+}
+
+fn verify_sentinel(
+    sentinel: str,
+    dev: u64,
+    inode: u64,
+    inode_hi: u64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if sentinel.is_empty() { return .Ok("ok") }
+    match try std.sys.Fs.stat(sentinel) {
+        .Ok(st) => {
+            if st.kind == .File && st.nlink <= 1 &&
+               (inode == 0 ||
+                   (st.dev == dev && st.inode == inode &&
+                       st.inode_hi == inode_hi)) {
+                .Ok("ok")
+            } else {
+                .Err("quota lock sentinel was replaced during operation")
+            }
+        }
+        .Err(_) => .Err(
+            "quota lock sentinel was replaced during operation",
+        ),
+    }
+}
+
+// Quota lock: one exclusive advisory lock per tenant base
+// (root+prefix), sentinel ".bloodstack-quota" inside the
+// base (reserved name, never listed or counted). Held across
+// quota check + stage + rename in put, and across delete, so
+// concurrent writers cannot both spend the same headroom or
+// credit the same replaced object twice. The base directory is
+// created and symlink-checked before the lock is taken; a lock
+// failure fails the put closed instead of writing unlocked.
+fn LocalStore.quota_lock(
+    store: LocalStore,
+) -> Result<QuotaLock, str> needs { std.sys.Fs } {
+    let prefix = match validate_local_prefix(store.prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let base = match checked_rel_path(store, prefix, store.prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match try std.sys.Fs.make_dir_all(base) {
+        .Ok(_) => {}
+        .Err(_) => return .Err("cannot create local storage directory"),
+    }
+    match checked_rel_path(store, prefix, store.prefix) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    // A sentinel planted as a symlink/hard link would make the
+    // lock operate on a file outside the root; refuse it
+    // before locking, and re-verify the locked name after:
+    // it must still be the same single-link inode that was
+    // checked (a swap to another regular file between the
+    // check and the lock is refused too), and a sentinel
+    // deleted under the lock fails closed — the lock would
+    // otherwise sit on an unlinked inode while the next
+    // writer locks a recreated name.
+    let sentinel = join_path(base, ".bloodstack-quota")
+    let pre_dev: u64 = 0
+    let pre_inode: u64 = 0
+    let pre_inode_hi: u64 = 0
+    // lock_path does not create the sentinel file, so claim
+    // the name first with CreateNew: a planted symlink, hard
+    // link, or directory makes the claim fail and the stat
+    // below refuses it, and a sentinel we created has a
+    // stable identity to pin across the lock.
+    match try std.sys.Fs.stat(sentinel) {
+        .Ok(_) => {}
+        .Err(_) => {
+            match try std.sys.Fs.open(sentinel, .CreateNew) {
+                .Ok(fd) => {
+                    let _ = try std.sys.Fs.close(fd)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    match try std.sys.Fs.stat(sentinel) {
+        .Ok(st) => {
+            if st.kind != .File || st.nlink > 1 {
+                return .Err(
+                    "quota lock sentinel is not a regular file",
+                )
+            }
+            pre_dev = st.dev
+            pre_inode = st.inode
+            pre_inode_hi = st.inode_hi
+        }
+        .Err(_) => return .Err(
+            "quota lock sentinel is not a regular file",
+        ),
+    }
+    let lock = match try std.sys.Fs.lock_path(sentinel) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(
+            "cannot lock local storage for quota check",
+        ),
+    }
+    match try std.sys.Fs.stat(sentinel) {
+        .Ok(st) => {
+            if st.kind != .File || st.nlink > 1 ||
+               (pre_inode != 0 &&
+                   (st.dev != pre_dev || st.inode != pre_inode ||
+                       st.inode_hi != pre_inode_hi)) {
+                std.sys.Fs.Lock.release(move lock)
+                return .Err(
+                    "quota lock sentinel is not a regular file",
+                )
+            }
+            .Ok(QuotaLock {
+                lock: lock,
+                sentinel: sentinel,
+                dev: st.dev,
+                inode: st.inode,
+                inode_hi: st.inode_hi,
+            })
+        }
+        .Err(_) => {
+            std.sys.Fs.Lock.release(move lock)
+            .Err("quota lock sentinel is not a regular file")
+        }
+    }
+}
+
+fn LocalStore.quota_configured(store: LocalStore) -> bool {
+    store.max_total_bytes > 0 || store.max_objects > 0
+}
+
+// Atomic put: policy and quota are checked first, then the body
+// is written to a staging file in the target directory, synced,
+// and renamed over the target. A concurrent reader sees the old
+// object or the new one, never a partial write; a crash or a
+// refused put leaves the old object intact, and the staging file
+// (reserved ".bloodstack-*" name, hidden from listings) is
+// removed on every failure path.
+//
+// The staging file is claimed with CreateNew (O_CREAT|O_EXCL):
+// a symlink, hard link, FIFO, or regular file planted at the
+// staging name is never followed or truncated, the attempt
+// simply moves to the next name. Before the rename, the staging
+// path is re-stat'ed and must still be the exact single-link
+// inode that was written and synced, so a staging file swapped
+// for a link mid-put is refused instead of renamed over the
+// target; after the rename, a target that is somehow a symlink
+// is unlinked and the put reported failed. Rename replaces a
+// symlink target itself rather than following it, and the
+// target path is re-verified after staging. The residual race
+// is a swap inside the verify-to-rename window by an attacker
+// who can already write inside the root; the Fs capability
+// exposes no descriptor-relative rename, so keep the root
+// writable only by the service account.
 pub fn LocalStore.put(
     store: LocalStore,
     key: str,
     body: Vec<u8>,
     options: PutOptions,
 ) -> Result<ObjectInfo, str> needs { std.sys.Fs } {
+    match effective_rel(store, key) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    if store.quota_configured() {
+        let held = match store.quota_lock() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let result = store.put_inner(
+            key, body, options,
+            held.sentinel.clone(), held.dev, held.inode,
+            held.inode_hi,
+        )
+        let verified = verify_sentinel(
+            held.sentinel.clone(), held.dev, held.inode,
+            held.inode_hi,
+        )
+        std.sys.Fs.Lock.release(move held.lock)
+        match verified {
+            .Ok(_) => return result,
+            .Err(m) => {
+                match result {
+                    .Ok(_) => return .Err(m),
+                    .Err(_) => return result,
+                }
+            }
+        }
+    }
+    store.put_inner(key, body, options, "", 0, 0, 0)
+}
+
+priv fn LocalStore.put_inner(
+    store: LocalStore,
+    key: str,
+    body: Vec<u8>,
+    options: PutOptions,
+    sentinel: str,
+    sentinel_dev: u64,
+    sentinel_inode: u64,
+    sentinel_inode_hi: u64,
+) -> Result<ObjectInfo, str> needs { std.sys.Fs } {
+    let resolved = match resolve_put_options(
+        key, body, options, store.max_object_bytes,
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match store.check_quota(key, body.len()) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
     let path = match checked_path(store, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let parent = try std.path.parent(path)
-    match parent {
-        .Ok(dir) => {
-            match try std.sys.Fs.make_dir_all(dir) {
-                .Ok(_) => {}
-                .Err(_) => return .Err("cannot create directory for ${key}"),
-            }
-        }
-        .Err(_) => {}
+    let parent = match try std.path.parent(path) {
+        .Ok(dir) => dir.clone(),
+        .Err(_) => ".",
+    }
+    match try std.sys.Fs.make_dir_all(parent) {
+        .Ok(_) => {}
+        .Err(_) => return .Err("cannot create directory for ${key}"),
     }
     // make_dir_all treats an existing symlink step as fine, so
     // re-verify the whole path now that the parents exist.
@@ -1014,23 +3594,179 @@ pub fn LocalStore.put(
         .Ok(_) => {}
         .Err(m) => return .Err(m),
     }
-    match try std.sys.Fs.write(path, body) {
+    // Pin the parent directory's identity. The path is re-checked
+    // by name before the rename, but a name check cannot see an
+    // intermediate directory swapped for a symlink and swapped
+    // back; comparing dev/inode before and after the rename at
+    // least detects a parent that is not the directory the
+    // staging file was created in (see the residual-race note on
+    // put: no descriptor-relative rename exists in Fs).
+    let parent_dev: u64 = 0
+    let parent_inode: u64 = 0
+    let parent_inode_hi: u64 = 0
+    match try std.sys.Fs.stat(parent) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err("local storage parent is not a directory: ${key}")
+            }
+            parent_dev = st.dev
+            parent_inode = st.inode
+            parent_inode_hi = st.inode_hi
+        }
+        .Err(_) => return .Err("cannot create directory for ${key}"),
+    }
+    let seed = std.sys.Fs.temp_seed(key)
+    let staging = ""
+    let staging_dev: u64 = 0
+    let staging_inode: u64 = 0
+    let staging_inode_hi: u64 = 0
+    let attempt: u64 = 0
+    loop {
+        if attempt >= 100 { break }
+        let candidate = join_path(
+            parent, ".bloodstack-tmp-${seed.0}-${seed.1}-${attempt}",
+        )
+        match try std.sys.Fs.open(candidate, .CreateNew) {
+            .Ok(fd) => {
+                let written = match try std.sys.Fs.write_all(fd, body) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                let synced = written && match try std.sys.Fs.sync(
+                    fd, .Stable,
+                ) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                let identity = match try std.sys.Fs.stat_fd(fd) {
+                    .Ok(st) => st,
+                    .Err(_) => {
+                        let _ = try std.sys.Fs.close(fd)
+                        remove_quiet(candidate)
+                        return .Err("cannot stage upload for ${key}")
+                    }
+                }
+                let _ = try std.sys.Fs.close(fd)
+                if !synced {
+                    remove_quiet(candidate)
+                    return .Err("cannot write ${key}")
+                }
+                staging = candidate.clone()
+                staging_dev = identity.dev
+                staging_inode = identity.inode
+                staging_inode_hi = identity.inode_hi
+                break
+            }
+            .Err(_) => { attempt = attempt + 1 }
+        }
+    }
+    if staging.is_empty() {
+        return .Err("cannot stage upload for ${key}")
+    }
+    match checked_path(store, key) {
         .Ok(_) => {}
-        .Err(_) => return .Err("cannot write ${key}"),
+        .Err(m) => {
+            remove_quiet(staging)
+            return .Err(m)
+        }
     }
-    let ctype = if options.content_type.is_empty() ||
-                   options.content_type == "application/octet-stream" {
-        guess_content_type(key)
-    } else {
-        options.content_type.clone()
+    // The staging path must still name the inode just written:
+    // a swap for a symlink/hard link/other file since the write
+    // is refused, with the planted name removed.
+    let staging_ok = match try std.sys.Fs.stat(staging) {
+        .Ok(st) => st.kind == .File && st.nlink <= 1 &&
+            (staging_inode == 0 ||
+                (st.dev == staging_dev && st.inode == staging_inode &&
+                    st.inode_hi == staging_inode_hi)),
+        .Err(_) => false,
     }
+    if !staging_ok {
+        remove_quiet(staging)
+        return .Err("staging file was replaced during put: ${key}")
+    }
+    // Parent must still be the pinned directory at rename time.
+    let parent_ok = match try std.sys.Fs.stat(parent) {
+        .Ok(st) => st.kind == .Dir &&
+            (parent_inode == 0 ||
+                (st.dev == parent_dev && st.inode == parent_inode &&
+                    st.inode_hi == parent_inode_hi)),
+        .Err(_) => false,
+    }
+    if !parent_ok {
+        remove_quiet(staging)
+        return .Err("local storage parent was replaced during put: ${key}")
+    }
+    // The quota sentinel must still name the locked inode at
+    // rename time: a swap since the lock was taken means
+    // another writer may be inside the quota section, so the
+    // staged object is refused instead of landed.
+    match verify_sentinel(
+        sentinel, sentinel_dev, sentinel_inode, sentinel_inode_hi,
+    ) {
+        .Ok(_) => {}
+        .Err(m) => {
+            remove_quiet(staging)
+            return .Err(m)
+        }
+    }
+    match try std.sys.Fs.rename(staging, path) {
+        .Ok(_) => {}
+        .Err(_) => {
+            remove_quiet(staging)
+            return .Err("cannot write ${key}")
+        }
+    }
+    // A target that is a symlink after the rename can only be a
+    // swap inside the verify-to-rename window; unlink the link
+    // itself (never its target) and fail the put. Likewise a
+    // parent whose identity changed across the rename means the
+    // object may have landed outside the root through a swapped
+    // intermediate directory: remove the object we just placed
+    // (only when it is still our staging inode) and fail.
+    let parent_after_ok = match try std.sys.Fs.stat(parent) {
+        .Ok(st) => st.kind == .Dir &&
+            (parent_inode == 0 ||
+                (st.dev == parent_dev && st.inode == parent_inode &&
+                    st.inode_hi == parent_inode_hi)),
+        .Err(_) => false,
+    }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                remove_quiet(path)
+                return .Err("symlink in local storage path: ${key}")
+            }
+            if !parent_after_ok {
+                if staging_inode != 0 && st.dev == staging_dev &&
+                   st.inode == staging_inode &&
+                   st.inode_hi == staging_inode_hi {
+                    remove_quiet(path)
+                }
+                return .Err(
+                    "local storage parent was replaced during put: ${key}",
+                )
+            }
+        }
+        .Err(_) => {
+            if !parent_after_ok {
+                return .Err(
+                    "local storage parent was replaced during put: ${key}",
+                )
+            }
+        }
+    }
+    // Best-effort directory sync so the rename itself is durable;
+    // the object is already visible, so a failure here must not
+    // turn a completed put into a reported error.
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
     .Ok(ObjectInfo {
         key: key.clone(),
         size: body.len(),
         etag: "\"${sha256_hex(body)}\"",
-        content_type: ctype,
+        content_type: resolved.content_type.clone(),
     })
 }
+
 
 pub fn LocalStore.get(store: LocalStore, key: str) -> Result<Vec<u8>, str>
     needs { std.sys.Fs }
@@ -1050,15 +3786,35 @@ pub fn LocalStore.get(store: LocalStore, key: str) -> Result<Vec<u8>, str>
             }
         }
     }
-    let kind_ok = match try std.sys.Fs.stat_fd(fd) {
-        .Ok(st) => st.kind == .File,
-        .Err(_) => false,
+    let stat = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => st,
+        .Err(_) => {
+            let _ = try std.sys.Fs.close(fd)
+            return .Err("NoSuchKey: ${key}")
+        }
     }
-    if !kind_ok {
+    if stat.kind != .File {
         let _ = try std.sys.Fs.close(fd)
         return .Err("NoSuchKey: ${key}")
     }
+    // A hard link names the same inode as a file that may live
+    // outside the root; O_NOFOLLOW does not help here. Objects
+    // written by put have exactly one link.
+    if stat.nlink > 1 {
+        let _ = try std.sys.Fs.close(fd)
+        return .Err("hard link in local storage path: ${key}")
+    }
+    // Refuse to read an oversize object whole into memory; the
+    // running total is checked too, in case the file grows
+    // between the stat and the read.
+    if store.max_object_bytes > 0 && stat.len > store.max_object_bytes {
+        let _ = try std.sys.Fs.close(fd)
+        return .Err(
+            "object exceeds max_object_bytes (${store.max_object_bytes})",
+        )
+    }
     let buf = std.bytes.Bytes.new()
+    let total: u64 = 0
     loop {
         let n = match try std.sys.Fs.read_some(fd, mut buf) {
             .Ok(v) => v,
@@ -1068,6 +3824,13 @@ pub fn LocalStore.get(store: LocalStore, key: str) -> Result<Vec<u8>, str>
             }
         }
         if n == 0 { break }
+        total = total + n
+        if store.max_object_bytes > 0 && total > store.max_object_bytes {
+            let _ = try std.sys.Fs.close(fd)
+            return .Err(
+                "object exceeds max_object_bytes (${store.max_object_bytes})",
+            )
+        }
     }
     let _ = try std.sys.Fs.close(fd)
     .Ok(std.bytes.Bytes.into_vec(buf))
@@ -1076,15 +3839,37 @@ pub fn LocalStore.get(store: LocalStore, key: str) -> Result<Vec<u8>, str>
 pub fn LocalStore.head(store: LocalStore, key: str) -> Result<ObjectInfo, str>
     needs { std.sys.Fs }
 {
+    // Size comes from stat, not from reading the object; the body
+    // is read (bounded by max_object_bytes, via get) only because
+    // the etag is its SHA-256.
+    let path = match checked_path(store, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let stat = match try std.sys.Fs.stat(path) {
+        .Ok(st) => st,
+        .Err(_) => return .Err("NoSuchKey: ${key}"),
+    }
+    if stat.kind != .File {
+        return .Err("NoSuchKey: ${key}")
+    }
+    if stat.nlink > 1 {
+        return .Err("hard link in local storage path: ${key}")
+    }
+    if store.max_object_bytes > 0 && stat.len > store.max_object_bytes {
+        return .Err(
+            "object exceeds max_object_bytes (${store.max_object_bytes})",
+        )
+    }
     let body = match store.get(key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
     .Ok(ObjectInfo {
         key: key.clone(),
-        size: body.len(),
+        size: stat.len,
         etag: "\"${sha256_hex(body)}\"",
-        content_type: guess_content_type(key),
+        content_type: safe_guess_content_type(key),
     })
 }
 
@@ -1093,8 +3878,10 @@ pub fn LocalStore.exists(store: LocalStore, key: str) -> bool needs { std.sys.Fs
         .Ok(v) => v,
         .Err(_) => return false,
     }
-    match try std.sys.Fs.exists(path) {
-        .Ok(v) => v,
+    // Consistent with get/head: only a single-link regular file
+    // counts as an existing object.
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .File && st.nlink <= 1,
         .Err(_) => false,
     }
 }
@@ -1105,6 +3892,48 @@ pub fn LocalStore.exists(store: LocalStore, key: str) -> bool needs { std.sys.Fs
 pub fn LocalStore.delete(store: LocalStore, key: str) -> Result<bool, str>
     needs { std.sys.Fs }
 {
+    // Same quota lock as put, so a delete cannot interleave with
+    // a quota check that is crediting the object being removed.
+    match effective_rel(store, key) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    if store.quota_configured() {
+        let held = match store.quota_lock() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let result = store.delete_inner(
+            key, held.sentinel.clone(), held.dev, held.inode,
+            held.inode_hi,
+        )
+        let verified = verify_sentinel(
+            held.sentinel.clone(), held.dev, held.inode,
+            held.inode_hi,
+        )
+        std.sys.Fs.Lock.release(move held.lock)
+        match verified {
+            .Ok(_) => return result,
+            .Err(m) => {
+                match result {
+                    .Ok(_) => return .Err(m),
+                    .Err(_) => return result,
+                }
+            }
+        }
+    }
+    store.delete_inner(key, "", 0, 0, 0)
+}
+
+priv fn LocalStore.delete_inner(
+    store: LocalStore,
+    key: str,
+    sentinel: str,
+    sentinel_dev: u64,
+    sentinel_inode: u64,
+    sentinel_inode_hi: u64,
+) -> Result<bool, str> needs { std.sys.Fs }
+{
     let path = match checked_path(store, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -1114,32 +3943,54 @@ pub fn LocalStore.delete(store: LocalStore, key: str) -> Result<bool, str>
         .Err(_) => false,
     }
     if !there { return .Ok(false) }
+    // Same sentinel-identity gate as put's rename: a swapped
+    // sentinel means the quota section may be shared, so the
+    // delete is refused instead of crediting headroom twice.
+    match verify_sentinel(
+        sentinel, sentinel_dev, sentinel_inode, sentinel_inode_hi,
+    ) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
     match try std.sys.Fs.remove(path) {
         .Ok(_) => .Ok(true),
         .Err(_) => .Err("cannot delete ${key}"),
     }
 }
 
+// Recursive listing with explicit failure: an unreadable
+// directory, a too-deep tree, or more objects than the listing
+// cap is an error, never a silently partial result. Symlinks and
+// atomic-put staging files are skipped, as are names no key could
+// address (dot segments, backslashes, controls).
 priv fn LocalStore.walk(
     store: LocalStore,
     dir: str,
     rel: str,
     depth: u64,
     mut out: Vec<ObjectInfo>,
-) needs { std.sys.Fs } {
+) -> Result<str, str> needs { std.sys.Fs } {
     // Keys are at most 1024 bytes, so a deeper tree cannot hold a
     // key this driver would accept; the cap also bounds recursion
     // if a directory is swapped mid-walk. Symlinks are never
     // recursed into or reported, so link cycles cannot form.
-    if depth > 512 { return }
+    if depth > 512 {
+        return .Err("local storage tree is too deep to list")
+    }
     let entries = match try std.sys.Fs.list(dir) {
         .Ok(v) => v,
-        .Err(_) => return,
+        .Err(_) => return .Err("cannot list local storage directory"),
     }
     for entry in entries {
         if entry.name.is_empty() || entry.name == "." || entry.name == ".." ||
            entry.name.contains("/") || entry.name.contains("\\") ||
-           has_control_chars(entry.name) {
+           entry.name.starts_with(".bloodstack-") ||
+           entry.name.starts_with("..bloodstack-") ||
+           has_control_chars(entry.name) ||
+           segment_is_encoded_traversal(entry.name) ||
+           segment_has_foldable_separator(entry.name) ||
+           segment_is_foldable_dots(entry.name) ||
+           entry.name.ends_with(".") || entry.name.ends_with(" ") {
             continue
         }
         let child_rel = if rel.is_empty() {
@@ -1147,6 +3998,7 @@ priv fn LocalStore.walk(
         } else {
             "${rel}/${entry.name}"
         }
+        if child_rel.len() > 1024 { continue }
         let child_path = join_path(dir, entry.name)
         if entry.kind == .Dir {
             // Re-lstat before recursing: a directory swapped for a
@@ -1156,16 +4008,30 @@ priv fn LocalStore.walk(
                 .Err(_) => false,
             }
             if still_dir {
-                store.walk(child_path, child_rel, depth + 1, mut out)
+                match store.walk(child_path, child_rel, depth + 1, mut out) {
+                    .Ok(_) => {}
+                    .Err(m) => return .Err(m),
+                }
             }
         } else if entry.kind == .File {
             match try std.sys.Fs.stat(child_path) {
                 .Ok(st) => {
-                    if st.kind == .File {
+                    // A hard link (nlink > 1) can name a file
+                    // outside the root just as a symlink can;
+                    // objects this driver writes always have
+                    // exactly one link, so linked files are
+                    // neither listed nor counted toward quota.
+                    if st.kind == .File && st.nlink <= 1 {
+                        if store.max_list_objects > 0 &&
+                           out.len() >= store.max_list_objects {
+                            return .Err(
+                                "local listing exceeds max_list_objects (${store.max_list_objects})",
+                            )
+                        }
                         out.push(ObjectInfo {
                             key: child_rel.clone(),
                             size: st.len,
-                            content_type: guess_content_type(child_rel),
+                            content_type: safe_guess_content_type(child_rel),
                         })
                     }
                 }
@@ -1174,10 +4040,41 @@ priv fn LocalStore.walk(
         }
         // .Symlink and .Other entries are skipped entirely.
     }
+    .Ok("ok")
+}
+
+// Merge sort by key: listing size is caller-capped, but the sort
+// must not be the quadratic part of a large listing.
+fn sort_objects(mut items: Vec<ObjectInfo>, lo: u64, hi: u64) {
+    if hi - lo < 2 { return }
+    let mid = lo + (hi - lo) / 2
+    sort_objects(mut items, lo, mid)
+    sort_objects(mut items, mid, hi)
+    let merged = Vec.new<ObjectInfo>()
+    let i = lo
+    let j = mid
+    loop {
+        if i >= mid && j >= hi { break }
+        if j >= hi || (i < mid && items[i].key <= items[j].key) {
+            merged.push(items[i].clone())
+            i = i + 1
+        } else {
+            merged.push(items[j].clone())
+            j = j + 1
+        }
+    }
+    let k: u64 = 0
+    loop {
+        if k >= merged.len() { break }
+        items[lo + k] = merged[k].clone()
+        k = k + 1
+    }
 }
 
 // Sorted by key. With a delimiter, keys past the first delimiter
 // after the prefix collapse into common_prefixes, matching S3.
+// A store whose base directory does not exist yet lists empty;
+// any other listing failure is an error.
 pub fn LocalStore.list_objects(
     store: LocalStore,
     prefix: str,
@@ -1187,7 +4084,10 @@ pub fn LocalStore.list_objects(
         .Ok(_) => {}
         .Err(m) => return .Err(m),
     }
-    let store_prefix = match validate_prefix(store.prefix) {
+    if delimiter.len() > 64 || has_control_chars(delimiter) {
+        return .Err("delimiter is invalid")
+    }
+    let store_prefix = match validate_local_prefix(store.prefix) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
@@ -1196,22 +4096,23 @@ pub fn LocalStore.list_objects(
         .Err(m) => return .Err(m),
     }
     let all = Vec.new<ObjectInfo>()
-    store.walk(base, "", 0, mut all)
-    // Insertion sort by key (listings are small; walk order is
-    // already per-directory sorted).
-    let i: u64 = 1
-    loop {
-        if i >= all.len() { break }
-        let item = all[i].clone()
-        let j = i
-        loop {
-            if j == 0 || all[j - 1].key <= item.key { break }
-            all[j] = all[j - 1].clone()
-            j = j - 1
+    match try std.sys.Fs.stat(base) {
+        .Ok(st) => {
+            // The operator-chosen root may itself be a symlink;
+            // a symlinked prefix below it was already refused by
+            // checked_rel_path.
+            if st.kind != .Dir &&
+               !(st.kind == .Symlink && store_prefix.is_empty()) {
+                return .Err("local storage base is not a directory")
+            }
+            match store.walk(base, "", 0, mut all) {
+                .Ok(_) => {}
+                .Err(m) => return .Err(m),
+            }
         }
-        all[j] = item
-        i = i + 1
+        .Err(_) => {}
     }
+    sort_objects(mut all, 0, all.len())
     let result = ListResult {}
     for obj in all {
         if !prefix.is_empty() && !obj.key.starts_with(prefix) { continue }
@@ -1232,4 +4133,243 @@ pub fn LocalStore.list_objects(
         }
     }
     .Ok(result)
+}
+
+// Signed page tokens (page_token_secret set): the token carries
+// the last entry key base64url-encoded plus its kind (object or
+// common prefix, so an object and a prefix with the same string
+// resume exactly), HMACed with the secret over the prefix and
+// delimiter it was minted for. Verification is constant-time
+// over the MAC; any edit, forgery, or cross-prefix reuse fails.
+fn base64url_encode(data: Vec<u8>) -> str {
+    let encoded = base64_encode(data)
+        .replace("+", "-")
+        .replace("/", "_")
+    loop {
+        if !encoded.ends_with("=") { break }
+        encoded = encoded[0..encoded.len() - 1].clone()
+    }
+    encoded
+}
+
+fn base64url_decode(text: str) -> Result<Vec<u8>, str> {
+    if text.len() % 4 == 1 {
+        return .Err("continuation token is invalid")
+    }
+    let out = Vec.new<u8>()
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        let value = if b >= 65 && b <= 90 { (b - 65).to_u64() }
+            else if b >= 97 && b <= 122 { (b - 71).to_u64() }
+            else if is_digit(b) { (b + 4).to_u64() }
+            else if b == 45 { 62 }
+            else if b == 95 { 63 }
+            else { return .Err("continuation token is invalid") }
+        acc = acc * 64 + value
+        bits = bits + 6
+        if bits >= 8 {
+            bits = bits - 8
+            let shift = if bits == 0 { 1 }
+                else if bits == 2 { 4 }
+                else if bits == 4 { 16 }
+                else { 64 }
+            out.push(((acc / shift) % 256).to_u8())
+            acc = acc % shift
+        }
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+fn page_token_mac(
+    secret: str,
+    prefix: str,
+    delimiter: str,
+    kind: str,
+    entry_key: str,
+) -> str {
+    hex_encode(hmac_sha256(
+        bytes_of(secret),
+        bytes_of(
+            "bloodstack-page-v1:${prefix.len()}:${prefix}${delimiter.len()}:${delimiter}${kind}:${entry_key}",
+        ),
+    ))
+}
+
+fn mint_page_token(
+    store: LocalStore,
+    prefix: str,
+    delimiter: str,
+    kind: str,
+    entry_key: str,
+) -> str {
+    if store.page_token_secret.is_empty() {
+        return entry_key.clone()
+    }
+    let mac = page_token_mac(
+        store.page_token_secret, prefix, delimiter, kind, entry_key,
+    )
+    "v1.${base64url_encode(bytes_of(entry_key))}.${kind}.${mac}"
+}
+
+// Returns (entry_key, kind) for a verified token, ("", "") for
+// no token. In legacy mode (no secret) the token is the plain
+// last key and kind is "".
+fn verify_page_token(
+    store: LocalStore,
+    prefix: str,
+    delimiter: str,
+    token: str,
+) -> Result<(str, str), str> {
+    if token.is_empty() { return .Ok(("", "")) }
+    if store.page_token_secret.is_empty() {
+        if token.len() > 1024 || has_control_chars(token) {
+            return .Err("continuation token is invalid")
+        }
+        return .Ok((token.clone(), ""))
+    }
+    if store.page_token_secret.len() < 16 {
+        return .Err("page_token_secret must be at least 16 characters")
+    }
+    if token.len() > 4096 || has_control_chars(token) {
+        return .Err("continuation token is invalid")
+    }
+    let parts = token.split(".")
+    if parts.len() != 4 || parts[0] != "v1" ||
+       (parts[2] != "o" && parts[2] != "p") {
+        return .Err("continuation token is invalid")
+    }
+    let key_bytes = match base64url_decode(parts[1].clone()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let key_buf = std.bytes.Bytes.new()
+    for b in key_bytes { key_buf.push_byte(b) }
+    let entry_key = key_buf.to_str() ?? ""
+    if entry_key.is_empty() || entry_key.len() > 1024 ||
+       has_unsafe_display_chars(entry_key) {
+        return .Err("continuation token is invalid")
+    }
+    // The encoding must be canonical: a re-encoded key that
+    // decodes the same but spells differently is still a token
+    // this store never minted.
+    if base64url_encode(bytes_of(entry_key)) != parts[1] {
+        return .Err("continuation token is invalid")
+    }
+    let expected = page_token_mac(
+        store.page_token_secret, prefix, delimiter,
+        parts[2].clone(), entry_key,
+    )
+    let presented = parts[3].clone()
+    if presented.len() != expected.len() {
+        return .Err("continuation token is invalid")
+    }
+    let diff: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= expected.len() { break }
+        if presented.byte(i) != expected.byte(i) { diff = diff + 1 }
+        i = i + 1
+    }
+    if diff != 0 {
+        return .Err("continuation token is invalid")
+    }
+    .Ok((entry_key, parts[2].clone()))
+}
+
+// One page of a listing, S3-style: at most max_keys entries
+// (objects and common prefixes together, in key order),
+// is_truncated when more remain, and next_token to pass back as
+// continuation_token for the following page. With
+// page_token_secret set the token is signed and bound to this
+// prefix/delimiter (see mint_page_token); without it, the token
+// is the last returned key/prefix and is only ever compared,
+// never used as a path.
+pub fn LocalStore.list_objects_page(
+    store: LocalStore,
+    prefix: str,
+    delimiter: str,
+    max_keys: u64,
+    continuation_token: str,
+) -> Result<ListResult, str> needs { std.sys.Fs } {
+    if max_keys == 0 || max_keys > MAX_LIST_OBJECTS {
+        return .Err("max_keys must be between 1 and 1000")
+    }
+    if !store.page_token_secret.is_empty() &&
+       store.page_token_secret.len() < 16 {
+        return .Err("page_token_secret must be at least 16 characters")
+    }
+    let (resume_key, resume_kind) = match verify_page_token(
+        store, prefix, delimiter, continuation_token,
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let full = match store.list_objects(prefix, delimiter) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    // Merge objects and common prefixes into one key-ordered
+    // stream; both halves arrive sorted. At an equal string the
+    // object sorts before the common prefix.
+    let page = ListResult {}
+    let oi: u64 = 0
+    let pi: u64 = 0
+    let taken: u64 = 0
+    let last = ""
+    let last_kind = "o"
+    loop {
+        let next_object = if oi < full.objects.len() {
+            full.objects[oi].key.clone()
+        } else {
+            ""
+        }
+        let next_prefix = if pi < full.common_prefixes.len() {
+            full.common_prefixes[pi].clone()
+        } else {
+            ""
+        }
+        if next_object.is_empty() && next_prefix.is_empty() { break }
+        let take_object = !next_object.is_empty() &&
+            (next_prefix.is_empty() || next_object <= next_prefix)
+        let entry_key = if take_object {
+            next_object.clone()
+        } else {
+            next_prefix.clone()
+        }
+        let entry_kind = if take_object { "o" } else { "p" }
+        if take_object { oi = oi + 1 } else { pi = pi + 1 }
+        if !resume_key.is_empty() {
+            let already_seen = if resume_kind.is_empty() {
+                entry_key <= resume_key
+            } else if entry_key != resume_key {
+                entry_key < resume_key
+            } else {
+                // Same string: object ("o") precedes prefix
+                // ("p"), so resume after the minted kind.
+                entry_kind <= resume_kind
+            }
+            if already_seen { continue }
+        }
+        if taken >= max_keys {
+            page.is_truncated = true
+            page.next_token = mint_page_token(
+                store, prefix, delimiter, last_kind, last,
+            )
+            break
+        }
+        if take_object {
+            page.objects.push(full.objects[oi - 1].clone())
+        } else {
+            page.common_prefixes.push(entry_key.clone())
+        }
+        last = entry_key.clone()
+        last_kind = entry_kind.clone()
+        taken = taken + 1
+    }
+    .Ok(page)
 }

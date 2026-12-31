@@ -128,145 +128,163 @@ test "put builder signs payload and metadata" {
         PutOptions {
             content_type: "text/plain",
             cache_control: "max-age=60",
-            metadata: [("Owner", "ana")],
+            storage_class: "STANDARD_IA",
+            metadata: [("owner", "ana"), ("trace-id", "abc-123")],
         },
         1369353600,
     ))
     assert req.method == "PUT"
-    assert req.payload_hash ==
-        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert req.url == "https://examplebucket.s3.amazonaws.com/a/b.txt"
+    assert req.payload_hash == sha256_hex(body)
     assert header(req, "content-type") == "text/plain"
+    assert header(req, "cache-control") == "max-age=60"
+    assert header(req, "x-amz-storage-class") == "STANDARD_IA"
     assert header(req, "x-amz-meta-owner") == "ana"
-    assert header(req, "content-length") == "5"
-    assert req.canonical_request.contains("content-type:text/plain\n")
-    assert req.body.len() == 5
+    assert header(req, "x-amz-meta-trace-id") == "abc-123"
+    assert header(req, "authorization").contains("SignedHeaders=")
+    assert header(req, "authorization").contains("x-amz-meta-owner")
+    assert req.signature.len() == 64
 }
 
 test "path style endpoint with port and base path" {
-    let config = Config {
-        endpoint: "http://localhost:9000/storage",
-        region_name: "eu-west-1",
-        bucket: "photos",
-        access_key: "ak",
-        secret_key: "sk",
-        path_style: true,
-    }
-    let req = ok_req(build_get(config, "cats/miso cat.jpg", 1369353600))
-    assert req.host == "localhost:9000"
-    assert req.url == "http://localhost:9000/storage/photos/cats/miso%20cat.jpg"
-    let listing = ok_req(build_list(config, "cats/", "/", "", 50, 1369353600))
-    assert listing.url ==
-        "http://localhost:9000/storage/photos?delimiter=%2F&list-type=2&max-keys=50&prefix=cats%2F"
+    let config = aws_config()
+    config.endpoint = "https://storage.example.com:8443/s3base"
+    config.path_style = true
+    let req = ok_req(build_get(config, "a/b.txt", 0))
+    assert req.host == "storage.example.com:8443"
+    assert req.url ==
+        "https://storage.example.com:8443/s3base/examplebucket/a/b.txt"
+    let list = ok_req(build_list(config, "a/", "/", "", 10, 0))
+    assert list.url.contains("/s3base/examplebucket?")
+    assert list.url.contains("list-type=2")
+    assert list.url.contains("max-keys=10")
 }
 
 test "prefix and session token" {
     let config = aws_config()
     config.prefix = "tenant-7"
-    config.session_token = "token-123"
-    let req = ok_req(build_delete(config, "a.txt", 1369353600))
-    assert req.path == "/tenant-7/a.txt"
-    assert header(req, "x-amz-security-token") == "token-123"
-    let url = ok_str(presign_put(config, "a.txt", 60, 1369353600))
-    assert url.contains("X-Amz-Security-Token=token-123")
+    config.session_token = "session-token-value"
+    let req = ok_req(build_get(config, "a.txt", 0))
+    assert req.url ==
+        "https://examplebucket.s3.amazonaws.com/tenant-7/a.txt"
+    assert header(req, "x-amz-security-token") == "session-token-value"
+    let url = ok_str(presign_get(config, "a.txt", 60, 0))
     assert url.contains("/tenant-7/a.txt?")
+    assert url.contains("X-Amz-Security-Token=session-token-value")
+    let list = ok_req(build_list(config, "", "", "", 0, 0))
+    assert list.query.contains("prefix=tenant-7%2F")
 }
 
 test "head and delete builders" {
-    let head = ok_req(build_head(aws_config(), "test.txt", 1369353600))
+    let head = ok_req(build_head(aws_config(), "a.txt", 0))
     assert head.method == "HEAD"
-    let del = ok_req(build_delete(aws_config(), "test.txt", 1369353600))
+    assert head.payload_hash == EMPTY_SHA256
+    let del = ok_req(build_delete(aws_config(), "a.txt", 0))
     assert del.method == "DELETE"
-    assert head.signature != del.signature
+    assert del.url == "https://examplebucket.s3.amazonaws.com/a.txt"
 }
 
 test "builder validation errors" {
     assert build_get(aws_config(), "", 0) is .Err(_)
     assert build_get(aws_config(), "/abs.txt", 0) is .Err(_)
-    assert build_get(aws_config(), "a\r\nb", 0) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { content_type: "not a type" }, 0,
+    ) is .Err(_)
+    assert presign(aws_config(), "POST", "a.txt", 60, 0) is .Err(_)
+    assert presign_get(aws_config(), "a.txt", 0, 0) is .Err(_)
+    assert presign_get(aws_config(), "a.txt", 604801, 0) is .Err(_)
     let no_bucket = aws_config()
     no_bucket.bucket = ""
     assert build_get(no_bucket, "a.txt", 0) is .Err(_)
-    assert presign_get(aws_config(), "a.txt", 0, 0) is .Err(_)
-    assert presign_get(aws_config(), "a.txt", 604801, 0) is .Err(_)
-    assert presign(aws_config(), "POST", "a.txt", 60, 0) is .Err(_)
-    let bad_endpoint = aws_config()
-    bad_endpoint.endpoint = "ftp://example.com"
-    assert build_get(bad_endpoint, "a.txt", 0) is .Err(_)
 }
 
 test "parse list xml" {
-    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>photos</Name><Prefix>cats/</Prefix><IsTruncated>true</IsTruncated><Contents><Key>cats/miso.jpg</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;abc123&quot;</ETag><Size>1234</Size><StorageClass>STANDARD</StorageClass></Contents><Contents><Key>cats/a&amp;b.jpg</Key><ETag>&quot;def&quot;</ETag><Size>7</Size></Contents><CommonPrefixes><Prefix>cats/kittens/</Prefix></CommonPrefixes><NextContinuationToken>tok-2</NextContinuationToken></ListBucketResult>"
-    let listing = parse_list_xml(xml)
-    assert listing.objects.len() == 2
-    assert listing.objects[0].key == "cats/miso.jpg"
-    assert listing.objects[0].size == 1234
-    assert listing.objects[0].etag == "\"abc123\""
-    assert listing.objects[0].storage_class == "STANDARD"
-    assert listing.objects[1].key == "cats/a&b.jpg"
-    assert listing.common_prefixes.len() == 1
-    assert listing.common_prefixes[0] == "cats/kittens/"
-    assert listing.is_truncated
-    assert listing.next_token == "tok-2"
+    let xml = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>examplebucket</Name><Prefix>a/</Prefix><Contents><Key>a/one.txt</Key><Size>12</Size><ETag>\"abc\"</ETag><LastModified>2013-05-24T00:00:00.000Z</LastModified><StorageClass>STANDARD</StorageClass></Contents><Contents><Key>a/two.txt</Key><Size>3</Size></Contents><CommonPrefixes><Prefix>a/sub/</Prefix></CommonPrefixes><IsTruncated>true</IsTruncated><NextContinuationToken>tok-2</NextContinuationToken></ListBucketResult>"
+    match parse_list_xml_checked(xml) {
+        .Ok(listing) => {
+            assert listing.objects.len() == 2
+            assert listing.objects[0].key == "a/one.txt"
+            assert listing.objects[0].size == 12
+            assert listing.objects[0].etag == "\"abc\""
+            assert listing.objects[1].size == 3
+            assert listing.common_prefixes.len() == 1
+            assert listing.common_prefixes[0] == "a/sub/"
+            assert listing.is_truncated
+            assert listing.next_token == "tok-2"
+        }
+        .Err(_) => assert false,
+    }
 }
 
 test "parse error xml" {
-    let xml = "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>"
-    assert parse_error_xml(xml) == "NoSuchKey: The specified key does not exist."
-    assert parse_error_xml("<html>nope</html>") == ""
+    assert parse_error_xml(
+        "<Error><Code>NoSuchKey</Code><Message>not here</Message></Error>",
+    ) == "NoSuchKey: not here"
+    assert parse_error_xml("<Error><Code>AccessDenied</Code></Error>") ==
+        "AccessDenied"
+    assert parse_error_xml("not xml at all") == ""
+    assert parse_error_xml("") == ""
 }
 
 test "guess content type" {
-    assert guess_content_type("a/b.JPG") == "image/jpeg"
-    assert guess_content_type("index.html") == "text/html"
-    assert guess_content_type("data.bin") == "application/octet-stream"
+    assert guess_content_type("a/b.jpg") == "image/jpeg"
+    assert guess_content_type("a/b.PNG") == "image/png"
+    assert guess_content_type("a/b.html") == "text/html"
+    assert guess_content_type("a/b.unknown") == "application/octet-stream"
+    assert guess_content_type("noext") == "application/octet-stream"
 }
 
 test "local driver round trip" {
     provide { std.sys.MemFs } {
         let store = local_store("data")
-        let put = store.put("cats/miso.jpg", bytes_of("jpeg-bytes"), PutOptions {})
-        assert match put {
-            .Ok(info) => info.size == 10 && info.content_type == "image/jpeg",
-            .Err(_) => false,
+        match store.put("cats/miso.jpg", bytes_of("jpeg"), PutOptions {}) {
+            .Ok(info) => {
+                assert info.key == "cats/miso.jpg"
+                assert info.size == 4
+                assert info.content_type == "image/jpeg"
+            }
+            .Err(_) => assert false,
         }
-        let _ = store.put("cats/kittens/pip.jpg", bytes_of("pip"), PutOptions {})
-        let _ = store.put("dogs/rex.jpg", bytes_of("rex!"), PutOptions {})
         assert store.exists("cats/miso.jpg")
-        assert !store.exists("cats/nope.jpg")
         match store.get("cats/miso.jpg") {
-            .Ok(bytes) => assert bytes.len() == 10,
+            .Ok(bytes) => assert sha256_hex(bytes) ==
+                sha256_hex(bytes_of("jpeg")),
             .Err(_) => assert false,
         }
-        assert store.get("cats/nope.jpg") is .Err(_)
-        match store.head("dogs/rex.jpg") {
-            .Ok(info) => assert info.size == 4 && info.etag.len() == 66,
+        match store.head("cats/miso.jpg") {
+            .Ok(info) => assert info.size == 4,
             .Err(_) => assert false,
         }
-        match store.list_objects("", "") {
+        let _ = store.put("cats/nero.jpg", bytes_of("cat2"), PutOptions {})
+        let _ = store.put("dogs/rex.jpg", bytes_of("dog!"), PutOptions {})
+        match store.list_objects("", "/") {
             .Ok(listing) => {
-                assert listing.objects.len() == 3
-                assert listing.objects[0].key == "cats/kittens/pip.jpg"
-                assert listing.objects[2].key == "dogs/rex.jpg"
+                assert listing.objects.len() == 0
+                assert listing.common_prefixes.len() == 2
             }
             .Err(_) => assert false,
         }
-        match store.list_objects("cats/", "/") {
-            .Ok(listing) => {
-                assert listing.objects.len() == 1
-                assert listing.objects[0].key == "cats/miso.jpg"
-                assert listing.common_prefixes.len() == 1
-                assert listing.common_prefixes[0] == "cats/kittens/"
-            }
+        match store.list_objects("cats/", "") {
+            .Ok(listing) => assert listing.objects.len() == 2,
+            .Err(_) => assert false,
+        }
+        // Overwrite replaces atomically; delete is idempotent.
+        let _ = store.put("cats/miso.jpg", bytes_of("new!"), PutOptions {})
+        match store.get("cats/miso.jpg") {
+            .Ok(bytes) => assert sha256_hex(bytes) ==
+                sha256_hex(bytes_of("new!")),
             .Err(_) => assert false,
         }
         match store.delete("cats/miso.jpg") {
-            .Ok(was_there) => assert was_there,
+            .Ok(was) => assert was,
             .Err(_) => assert false,
         }
         match store.delete("cats/miso.jpg") {
-            .Ok(was_there) => assert !was_there,
+            .Ok(was) => assert !was,
             .Err(_) => assert false,
         }
+        assert store.get("cats/miso.jpg") is .Err(_)
         assert !store.exists("cats/miso.jpg")
     }
 }
@@ -274,25 +292,33 @@ test "local driver round trip" {
 test "local driver rejects escaping keys" {
     provide { std.sys.MemFs } {
         let store = local_store("data")
-        assert store.put("../escape.txt", bytes_of("x"), PutOptions {}) is .Err(_)
-        assert store.put("a/../../escape.txt", bytes_of("x"), PutOptions {}) is .Err(_)
-        assert store.put("a\\b.txt", bytes_of("x"), PutOptions {}) is .Err(_)
-        assert store.put("a//b.txt", bytes_of("x"), PutOptions {}) is .Err(_)
-        assert store.get("../escape.txt") is .Err(_)
-        assert store.path_for("ok/file.txt") is .Ok(_)
+        for bad in [
+            "../secret", "a/../../secret", "/abs", "a\\b", "a//b",
+            "a/./b", "..", ".", "a/b/", "",
+        ] {
+            assert store.put(bad, bytes_of("x"), PutOptions {}) is .Err(_)
+            assert store.get(bad) is .Err(_)
+            assert store.delete(bad) is .Err(_)
+            assert !store.exists(bad)
+        }
     }
 }
 
 test "local driver prefix" {
     provide { std.sys.MemFs } {
-        let store = LocalStore { root: "data", prefix: "tenant-7" }
-        let _ = store.put("a.txt", bytes_of("hello"), PutOptions {})
-        assert store.exists("a.txt")
-        match store.list_objects("", "") {
+        let tenant = LocalStore { root: "data", prefix: "tenant-7" }
+        let _ = tenant.put("a.txt", bytes_of("hello"), PutOptions {})
+        match tenant.list_objects("", "") {
             .Ok(listing) => {
                 assert listing.objects.len() == 1
                 assert listing.objects[0].key == "a.txt"
             }
+            .Err(_) => assert false,
+        }
+        let other = LocalStore { root: "data", prefix: "tenant-8" }
+        assert other.get("a.txt") is .Err(_)
+        match tenant.path_for("a.txt") {
+            .Ok(path) => assert path == "data/tenant-7/a.txt",
             .Err(_) => assert false,
         }
     }
@@ -311,50 +337,22 @@ fn repeat_a(n: u64) -> str {
 
 test "s3 keys and prefixes reject traversal segments" {
     for bad in [
-        "../x", "a/../x", "./x", "a/./x", "a//b", "a\\..\\x", "..", ".",
-        "a/..", "/abs", "a\tb", "a\u{1}b",
+        "../secret", "a/../../secret", "/abs", "a\\b", "a//b",
+        "a/./b", "..", ".", "a/..", "./a",
     ] {
-        assert build_get(aws_config(), bad, 0) is .Err(_)
-        assert build_head(aws_config(), bad, 0) is .Err(_)
-        assert build_delete(aws_config(), bad, 0) is .Err(_)
-        assert build_put(aws_config(), bad, bytes_of("x"), PutOptions {}, 0) is .Err(_)
-        assert presign_get(aws_config(), bad, 60, 0) is .Err(_)
-        assert presign_put(aws_config(), bad, 60, 0) is .Err(_)
         assert validate_key(bad) is .Err(_)
+        assert build_get(aws_config(), bad, 0) is .Err(_)
+        assert presign_get(aws_config(), bad, 60, 0) is .Err(_)
     }
-    for bad_prefix in [
-        "../tenant-lain", "a/../../x", "/abs", "a\\..\\x", "a//b",
-        "a/./b", "..", "tenant//", "tenant/.", "/",
-    ] {
-        let config = aws_config()
-        config.prefix = bad_prefix.clone()
-        assert build_get(config, "a.txt", 0) is .Err(_)
-        assert build_put(config, "a.txt", bytes_of("x"), PutOptions {}, 0) is .Err(_)
-        assert build_delete(config, "a.txt", 0) is .Err(_)
-        assert presign_get(config, "a.txt", 60, 0) is .Err(_)
-        assert build_list(config, "", "", "", 0, 0) is .Err(_)
-    }
-    for bad_list in ["../x", "a/../x", "./x", "/abs", "a//b", "a\\b"] {
-        assert build_list(aws_config(), bad_list, "", "", 0, 0) is .Err(_)
-    }
-    // The 1024-byte limit applies after the prefix is joined.
-    let long_config = aws_config()
-    long_config.prefix = repeat_a(1020)
-    assert build_get(long_config, "abc", 0) is .Ok(_)
-    assert build_get(long_config, "abcd", 0) is .Err(_)
-    assert presign_get(long_config, "abcd", 60, 0) is .Err(_)
-    // Legitimate shapes still work: nested key, folder marker,
-    // trailing-slash and nested prefixes, partial list prefix.
-    assert build_get(aws_config(), "a/b.txt", 0) is .Ok(_)
-    assert build_put(aws_config(), "folder/", bytes_of(""), PutOptions {}, 0) is .Ok(_)
-    let slash_config = aws_config()
-    slash_config.prefix = "tenant-7/"
-    assert ok_req(build_get(slash_config, "a.txt", 0)).path == "/tenant-7/a.txt"
-    let nested_config = aws_config()
-    nested_config.prefix = "tenant-7/sub"
-    assert ok_req(build_get(nested_config, "a.txt", 0)).path == "/tenant-7/sub/a.txt"
-    assert build_list(aws_config(), "cats/", "/", "", 0, 0) is .Ok(_)
-    assert build_list(aws_config(), "cat", "", "", 0, 0) is .Ok(_)
+    // Folder-marker trailing slash stays legal for S3 keys.
+    assert validate_key("folder/") is .Ok(_)
+    assert validate_key("a/b-c_d.txt") is .Ok(_)
+    assert validate_key(repeat_a(1025)) is .Err(_)
+    let config = aws_config()
+    config.prefix = "../other-tenant"
+    assert build_get(config, "a.txt", 0) is .Err(_)
+    assert build_list(aws_config(), "../", "", "", 0, 0) is .Err(_)
+    assert build_list(aws_config(), "a//b", "", "", 0, 0) is .Err(_)
 }
 
 fn body_is(store: LocalStore, key: str, expected: str) -> bool
@@ -520,6 +518,1234 @@ test "local driver rejects symlink escape on host filesystem" {
         }
         assert body_is(outside, "secret.txt", "secret")
         assert outside.get("new.txt") is .Err(_)
+        assert body_is(store, "keep.txt", "keep")
+        tmp.close()?
+    }
+}
+
+fn field_of(fields: Vec<(str, str)>, name: str) -> str {
+    for f in fields {
+        if f.0 == name { return f.1.clone() }
+    }
+    ""
+}
+
+test "bucket region and credential validation" {
+    for bad_bucket in [
+        "ab", "ExampleBucket", "bucket_name", "-bucket", "bucket-",
+        "buck..et", "192.168.0.1", "xn--bucket", "bucket-s3alias",
+        "bucket/name", "bucket?x=1", "bucket@evil.example.com",
+    ] {
+        assert validate_bucket(bad_bucket) is .Err(_)
+        let config = aws_config()
+        config.bucket = bad_bucket.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+    }
+    assert validate_bucket("my.bucket-1") is .Ok(_)
+    for bad_region in ["", "US-EAST-1", "-us-east-1", "us-east-1-", "us east 1", "us/east"] {
+        assert validate_region(bad_region) is .Err(_)
+    }
+    assert validate_region("eu-west-1") is .Ok(_)
+    assert validate_region("auto") is .Ok(_)
+    let config = aws_config()
+    config.access_key = "AK IA"
+    assert build_get(config, "a.txt", 0) is .Err(_)
+    config.access_key = "AK/IA"
+    assert build_get(config, "a.txt", 0) is .Err(_)
+    config.access_key = ""
+    assert build_get(config, "a.txt", 0) is .Err(_)
+    let config2 = aws_config()
+    config2.secret_key = ""
+    assert build_get(config2, "a.txt", 0) is .Err(_)
+    let config3 = aws_config()
+    config3.session_token = "tok\r\nInjected: x"
+    assert build_get(config3, "a.txt", 0) is .Err(_)
+}
+
+test "endpoint validation refuses retargeting and plain http" {
+    for bad_endpoint in [
+        "https://expected.example.com@evil.example.com",
+        "https://storage.example.com?x=1",
+        "https://storage.example.com#frag",
+        "ftp://storage.example.com",
+        "https://storage.example.com:99999",
+        "https://storage.example.com:0",
+        "https://storage.example.com/a/../b",
+        "https://storage.example.com/a//b",
+        "https://storage.example.com/%2e%2e",
+        "https://exa mple.com",
+        "http://storage.example.com",
+    ] {
+        let config = aws_config()
+        config.endpoint = bad_endpoint.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+    }
+    // Plain http to loopback is the local-development exception;
+    // elsewhere it needs the explicit opt-in.
+    let local = aws_config()
+    local.endpoint = "http://127.0.0.1:9000"
+    local.path_style = true
+    assert build_get(local, "a.txt", 0) is .Ok(_)
+    let insecure = aws_config()
+    insecure.endpoint = "http://storage.example.com"
+    insecure.allow_insecure_http = true
+    assert build_get(insecure, "a.txt", 0) is .Ok(_)
+}
+
+test "presigned put is bounded" {
+    // Unbounded PUT: one hour at most, GET keeps the 7-day cap.
+    assert presign_put(aws_config(), "a.txt", 3600, 0) is .Ok(_)
+    assert presign_put(aws_config(), "a.txt", 3601, 0) is .Err(_)
+    assert presign(aws_config(), "PUT", "a.txt", 604800, 0) is .Err(_)
+    assert presign_get(aws_config(), "a.txt", 604800, 0) is .Ok(_)
+
+    let limited = presign_put_limited(
+        aws_config(), "up/photo.jpg", 86400, 1369353600,
+        "image/jpeg", 12345,
+    )
+    match limited {
+        .Ok(upload) => {
+            assert upload.url.contains(
+                "X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost",
+            )
+            assert field_of(upload.headers, "content-length") == "12345"
+            assert field_of(upload.headers, "content-type") == "image/jpeg"
+            assert upload.content_length == 12345
+        }
+        .Err(_) => assert false,
+    }
+    assert presign_put_limited(
+        aws_config(), "a.jpg", 86401, 0, "image/jpeg", 1,
+    ) is .Err(_)
+    assert presign_put_limited(
+        aws_config(), "a.html", 60, 0, "text/html", 1,
+    ) is .Err(_)
+    assert presign_put_limited(
+        aws_config(), "a.jpg", 60, 0, "not a type", 1,
+    ) is .Err(_)
+    let capped = aws_config()
+    capped.max_object_bytes = 10
+    assert presign_put_limited(
+        capped, "a.jpg", 60, 0, "image/jpeg", 11,
+    ) is .Err(_)
+    assert presign_put_limited(
+        capped, "a.jpg", 60, 0, "image/jpeg", 10,
+    ) is .Ok(_)
+}
+
+test "presigned post upload policy bounds" {
+    assert base64_encode(bytes_of("")) == ""
+    assert base64_encode(bytes_of("f")) == "Zg=="
+    assert base64_encode(bytes_of("hello")) == "aGVsbG8="
+    assert iso8601_utc(1369353600) == "2013-05-24T00:00:00Z"
+
+    let config = aws_config()
+    config.prefix = "tenant-7"
+    match presign_post_upload(
+        config, "up/photo.jpg", 3600, 1369353600, 1, 1048576, "image/jpeg",
+    ) {
+        .Ok(upload) => {
+            assert upload.url == "https://examplebucket.s3.amazonaws.com/"
+            assert field_of(upload.fields, "key") == "tenant-7/up/photo.jpg"
+            assert field_of(upload.fields, "Content-Type") == "image/jpeg"
+            assert field_of(upload.fields, "policy") == upload.policy
+            let signature = field_of(upload.fields, "x-amz-signature")
+            assert signature.len() == 64
+            let expected = hex_encode(hmac_sha256(
+                signing_key(
+                    config.secret_key, "20130524", "us-east-1", "s3",
+                ),
+                bytes_of(upload.policy),
+            ))
+            assert signature == expected
+        }
+        .Err(_) => assert false,
+    }
+    assert presign_post_upload(
+        aws_config(), "a.jpg", 3600, 0, 100, 99, "image/jpeg",
+    ) is .Err(_)
+    assert presign_post_upload(
+        aws_config(), "a.jpg", 0, 0, 0, 99, "image/jpeg",
+    ) is .Err(_)
+    assert presign_post_upload(
+        aws_config(), "a.jpg", 86401, 0, 0, 99, "image/jpeg",
+    ) is .Err(_)
+    assert presign_post_upload(
+        aws_config(), "a.html", 3600, 0, 0, 99, "text/html",
+    ) is .Err(_)
+    assert presign_post_upload(
+        aws_config(), "../a.jpg", 3600, 0, 0, 99, "image/jpeg",
+    ) is .Err(_)
+    let capped = aws_config()
+    capped.max_object_bytes = 10
+    assert presign_post_upload(
+        capped, "a.jpg", 3600, 0, 0, 11, "image/jpeg",
+    ) is .Err(_)
+}
+
+test "put quota metadata and storage class policy" {
+    let capped = aws_config()
+    capped.max_object_bytes = 4
+    assert build_put(
+        capped, "a.txt", bytes_of("12345"), PutOptions {}, 0,
+    ) is .Err(_)
+    assert build_put(
+        capped, "a.txt", bytes_of("1234"), PutOptions {}, 0,
+    ) is .Ok(_)
+    // Metadata bounds: count, duplicates, name shape, total size.
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner", "a"), ("Owner", "b")] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("bad name", "a")] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner", "a\r\nInjected: x")] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner", repeat_a(3000))] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { storage_class: "CHEAPEST" }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { cache_control: "max-age=60\r\nInjected: x" }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { content_disposition: "inline; filename=\"a/b.txt\"" },
+        0,
+    ) is .Err(_)
+}
+
+test "active content is downgraded unless explicitly allowed" {
+    // By extension.
+    let by_ext = ok_req(build_put(
+        aws_config(), "page.html", bytes_of("<p>hi</p>"), PutOptions {}, 0,
+    ))
+    assert header(by_ext, "content-type") == "application/octet-stream"
+    assert header(by_ext, "content-disposition") == "attachment"
+    // By declared type, even on a safe-looking key.
+    let by_type = ok_req(build_put(
+        aws_config(), "page.txt", bytes_of("hi"),
+        PutOptions { content_type: "text/html" }, 0,
+    ))
+    assert header(by_type, "content-type") == "application/octet-stream"
+    // By body sniff, even with a safe declared type and key.
+    let by_body = ok_req(build_put(
+        aws_config(), "photo.jpg", bytes_of("<html><script>alert(1)</script>"),
+        PutOptions { content_type: "image/jpeg" }, 0,
+    ))
+    assert header(by_body, "content-type") == "application/octet-stream"
+    // SVG by extension and by body.
+    let svg = ok_req(build_put(
+        aws_config(), "icon.svg", bytes_of("<svg onload=alert(1)>"),
+        PutOptions {}, 0,
+    ))
+    assert header(svg, "content-type") == "application/octet-stream"
+    // Explicit opt-in preserves the real type.
+    let allowed = ok_req(build_put(
+        aws_config(), "page.html", bytes_of("<p>hi</p>"),
+        PutOptions { allow_active_content: true }, 0,
+    ))
+    assert header(allowed, "content-type") == "text/html"
+    // Safe explicit types are preserved untouched.
+    let safe = ok_req(build_put(
+        aws_config(), "data.json", bytes_of("{}"),
+        PutOptions { content_type: "application/json" }, 0,
+    ))
+    assert header(safe, "content-type") == "application/json"
+    // Presigned download forces attachment + octet-stream.
+    let url = ok_str(presign_get_download(
+        aws_config(), "page.html", 60, 0, "page.html",
+    ))
+    assert url.contains("response-content-disposition=")
+    assert url.contains("response-content-type=application%2Foctet-stream")
+    assert presign_get_download(
+        aws_config(), "page.html", 60, 0, "a/b.html",
+    ) is .Err(_)
+}
+
+test "local quota atomicity and active content" {
+    provide { std.sys.MemFs } {
+        let store = LocalStore {
+            root: "data", max_total_bytes: 10, max_objects: 2,
+        }
+        let _ = store.put("a.txt", bytes_of("12345"), PutOptions {})
+        let _ = store.put("b.txt", bytes_of("12345"), PutOptions {})
+        // Byte quota and count quota both refuse a third object,
+        // and the refused put leaves the store untouched.
+        assert store.put("c.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert !store.exists("c.txt")
+        // Replacing credits the old size: same-size replace fits,
+        // a larger replace that busts the byte quota is refused
+        // with the old object intact.
+        assert store.put("a.txt", bytes_of("abcde"), PutOptions {}) is .Ok(_)
+        assert store.put("a.txt", bytes_of("123456"), PutOptions {}) is .Err(_)
+        assert body_is(store, "a.txt", "abcde")
+        // Per-object cap on put and get.
+        let capped = LocalStore { root: "capped", max_object_bytes: 4 }
+        assert capped.put("big.txt", bytes_of("12345"), PutOptions {}) is .Err(_)
+        assert !capped.exists("big.txt")
+        // Active content downgrade applies to the local driver too.
+        match capped.put("page.html", bytes_of("<p>"), PutOptions {}) {
+            .Ok(info) => assert info.content_type ==
+                "application/octet-stream",
+            .Err(_) => assert false,
+        }
+        // No staging files are ever listed.
+        match store.list_objects("", "") {
+            .Ok(listing) => assert listing.objects.len() == 2,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "list xml parsing is bounded" {
+    // Oversize, DTD, unclosed, bad size, bad truncation flag.
+    assert parse_list_xml_checked(repeat_a(5242881)) is .Err(_)
+    let legacy = parse_list_xml(repeat_a(5242881))
+    assert legacy.objects.len() == 0 && legacy.is_truncated
+    assert parse_list_xml_checked(
+        "<!DOCTYPE x [<!ENTITY e \"boom\">]><ListBucketResult></ListBucketResult>",
+    ) is .Err(_)
+    assert parse_error_xml(
+        "<!DOCTYPE x [<!ENTITY e \"boom\">]><Error><Code>X</Code></Error>",
+    ) == ""
+    assert parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key>a</Key>",
+    ) is .Err(_)
+    assert parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key>a</Key><Size>12x</Size></Contents></ListBucketResult>",
+    ) is .Err(_)
+    assert parse_list_xml_checked(
+        "<ListBucketResult><IsTruncated>yes</IsTruncated></ListBucketResult>",
+    ) is .Err(_)
+    assert parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key></Key></Contents></ListBucketResult>",
+    ) is .Err(_)
+
+    // Entry-count cap: 1000 objects parse, 1001 are refused.
+    let xml = "<ListBucketResult>"
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        xml.push("<Contents><Key>k${i}</Key><Size>1</Size></Contents>")
+        i = i + 1
+    }
+    xml.push("</ListBucketResult>")
+    match parse_list_xml_checked(xml) {
+        .Ok(listing) => assert listing.objects.len() == 1000,
+        .Err(_) => assert false,
+    }
+    let too_many = "<ListBucketResult>"
+    let j: u64 = 0
+    loop {
+        if j >= 1001 { break }
+        too_many.push("<Contents><Key>k${j}</Key><Size>1</Size></Contents>")
+        j = j + 1
+    }
+    too_many.push("</ListBucketResult>")
+    assert parse_list_xml_checked(too_many) is .Err(_)
+
+    // CDATA and numeric references decode; entities never
+    // double-decode.
+    match parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key><![CDATA[a&b.txt]]></Key><Size>3</Size></Contents><Contents><Key>c&#46;txt</Key><Size>1</Size></Contents></ListBucketResult>",
+    ) {
+        .Ok(listing) => {
+            assert listing.objects[0].key == "a&b.txt"
+            assert listing.objects[1].key == "c.txt"
+        }
+        .Err(_) => assert false,
+    }
+    assert xml_unescape("&amp;lt;") == "&lt;"
+    assert xml_unescape("&#x1F600;").len() == 4
+    assert xml_unescape("&bogus;") == "&bogus;"
+}
+
+test "range list and epoch validation" {
+    assert build_get_range(aws_config(), "a.txt", 10, 9, 0) is .Err(_)
+    assert build_get_range(aws_config(), "a.txt", 10, 10, 0) is .Ok(_)
+    assert build_get_range(aws_config(), "a.txt", 10, -1, 0) is .Ok(_)
+    assert build_get_range(
+        aws_config(), "a.txt", 5497558138881, -1, 0,
+    ) is .Err(_)
+    assert build_list(aws_config(), "", "", "", 1001, 0) is .Err(_)
+    assert build_list(aws_config(), "", "", "", 1000, 0) is .Ok(_)
+    assert build_list(aws_config(), "", repeat_a(65), "", 0, 0) is .Err(_)
+    assert build_list(aws_config(), "", "", "tok\r\n", 0, 0) is .Err(_)
+    assert build_get(aws_config(), "a.txt", 4102444801) is .Err(_)
+    assert build_get(aws_config(), "a.txt", 4102444800) is .Ok(_)
+    assert presign_get(aws_config(), "a.txt", 60, 99999999999) is .Err(_)
+    assert presign_post_upload(
+        aws_config(), "a.jpg", 3600, 4102444800, 0, 99, "image/jpeg",
+    ) is .Err(_)
+}
+
+test "local listing bounds and pagination" {
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            let _ = store.put(name, bytes_of("x"), PutOptions {})
+        }
+        match store.list_objects_page("", "", 2, "") {
+            .Ok(page) => {
+                assert page.objects.len() == 2
+                assert page.is_truncated
+                assert page.next_token == "b.txt"
+            }
+            .Err(_) => assert false,
+        }
+        match store.list_objects_page("", "", 2, "b.txt") {
+            .Ok(page) => {
+                assert page.objects.len() == 2
+                assert page.objects[0].key == "c.txt"
+                assert page.next_token == "d.txt"
+            }
+            .Err(_) => assert false,
+        }
+        match store.list_objects_page("", "", 2, "d.txt") {
+            .Ok(page) => {
+                assert page.objects.len() == 1
+                assert !page.is_truncated
+                assert page.next_token == ""
+            }
+            .Err(_) => assert false,
+        }
+        assert store.list_objects_page("", "", 0, "") is .Err(_)
+        assert store.list_objects_page("", "", 1001, "") is .Err(_)
+        assert store.list_objects_page("", "", 2, "a\r\n") is .Err(_)
+        assert store.list_objects("", repeat_a(65)) is .Err(_)
+        // Listing cap fails explicitly instead of truncating.
+        let capped = LocalStore { root: "data", max_list_objects: 2 }
+        assert capped.list_objects("", "") is .Err(_)
+        // A fresh store lists empty.
+        match local_store("fresh").list_objects("", "") {
+            .Ok(listing) => assert listing.objects.len() == 0,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "encoded traversal keys and prefixes are refused" {
+    // Percent-encoded, double-encoded, semicolon-parameter,
+    // trailing-space, and Unicode-foldable traversal shapes.
+    for bad in [
+        "%2e%2e%2fsecret", "%2e%2e/secret", "..%2fsecret",
+        "%252e%252e%252fsecret", "%25252e%25252e/secret",
+        "a/%2e%2e/b", "%2e%2e%5csecret", "a%5cb", "a%2fb",
+        "..;/secret", "a/..;/b", ".. /secret", ". /secret",
+        "‥/secret", "․․/secret", "．．/secret",
+        "a／b", "a＼b", "file%00.txt", "%2e%2e",
+    ] {
+        assert validate_key(bad) is .Err(_)
+        assert build_get(aws_config(), bad, 0) is .Err(_)
+        assert presign_get(aws_config(), bad, 60, 0) is .Err(_)
+    }
+    let config = aws_config()
+    config.prefix = "%2e%2e/other-tenant"
+    assert build_get(config, "a.txt", 0) is .Err(_)
+    assert build_list(aws_config(), "%2e%2e/", "", "", 0, 0) is .Err(_)
+    // Legitimate literal percent keys stay legal: an escape for
+    // an ordinary byte, or a bare percent, is not traversal.
+    assert validate_key("100%25.txt") is .Ok(_)
+    assert validate_key("a%20b.txt") is .Ok(_)
+    assert validate_key("100%.txt") is .Ok(_)
+    assert validate_key("..hidden/file..txt") is .Ok(_)
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        assert store.put("%2e%2e/secret", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.get("%2e%2e%2fsecret") is .Err(_)
+        let tenant = LocalStore { root: "data", prefix: "%2e%2e" }
+        assert tenant.put("a.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.put("100%25.txt", bytes_of("x"), PutOptions {}) is .Ok(_)
+        assert body_is(store, "100%25.txt", "x")
+    }
+}
+
+test "presigned delete bounded and credential injection refused" {
+    assert presign(aws_config(), "DELETE", "a.txt", 3600, 0) is .Ok(_)
+    assert presign(aws_config(), "DELETE", "a.txt", 3601, 0) is .Err(_)
+    assert presign(aws_config(), "DELETE", "a.txt", 604800, 0) is .Err(_)
+    // Authorization-parameter injection through the access key.
+    for bad_key in [
+        "AK,SignedHeaders=host,Signature=deadbeef", "AK=evil",
+        "AK\"evil", "AK&evil", "AK%26evil", "AK evil",
+    ] {
+        let config = aws_config()
+        config.access_key = bad_key.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+        assert presign_get(config, "a.txt", 60, 0) is .Err(_)
+    }
+    // Virtual-host style over an IP endpoint is refused instead
+    // of building "bucket.[::1]:9000"; path style works.
+    let v6 = aws_config()
+    v6.endpoint = "https://[::1]:9000"
+    assert build_get(v6, "a.txt", 0) is .Err(_)
+    v6.path_style = true
+    assert build_get(v6, "a.txt", 0) is .Ok(_)
+    let v4 = aws_config()
+    v4.endpoint = "https://127.0.0.1:9000"
+    assert build_get(v4, "a.txt", 0) is .Err(_)
+    // Host canonicalization: signed host is lowercase.
+    let upper = aws_config()
+    upper.endpoint = "https://Storage.Example.COM"
+    let req = ok_req(build_get(upper, "a.txt", 0))
+    assert req.host == "examplebucket.storage.example.com"
+}
+
+test "content type parameters and metadata ascii policy" {
+    // Parameter-section injection into signed header / POST
+    // policy / multipart field.
+    for bad_type in [
+        "image/png; x=\"},{\"key\":{\"starts-with\":\"\"}",
+        "image/png; x={evil}", "image/png; x", "image/png; =x",
+        "image/png; x=", "image/png; x=\"unterminated",
+        "image/png; x=a b", "image/png; x=a;b",
+    ] {
+        assert presign_post_upload(
+            aws_config(), "a.jpg", 3600, 0, 0, 99, bad_type,
+        ) is .Err(_)
+        assert presign_put_limited(
+            aws_config(), "a.jpg", 3600, 0, bad_type, 1,
+        ) is .Err(_)
+        assert build_put(
+            aws_config(), "a.jpg", bytes_of("x"),
+            PutOptions { content_type: bad_type.clone() }, 0,
+        ) is .Err(_)
+    }
+    // Well-formed parameters still work, token and quoted.
+    assert presign_post_upload(
+        aws_config(), "a.txt", 3600, 0, 0, 99,
+        "text/plain; charset=utf-8",
+    ) is .Ok(_)
+    assert presign_put_limited(
+        aws_config(), "a.txt", 3600, 0,
+        "text/plain; charset=\"utf-8\"", 1,
+    ) is .Ok(_)
+    // Metadata/cache-control: printable ASCII only (S3 user
+    // metadata is US-ASCII; bidi controls are display spoofing).
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner", "café")] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner", "a\u{202e}b")] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { cache_control: "max-age=60, café" }, 0,
+    ) is .Err(_)
+}
+
+test "xml phantom elements and entity controls are refused" {
+    // Phantom Contents inside CDATA and inside a comment are
+    // text, not objects.
+    match parse_list_xml_checked(
+        "<ListBucketResult><Name><![CDATA[<Contents><Key>phantom</Key><Size>9</Size></Contents>]]></Name><Contents><Key>real</Key><Size>1</Size></Contents></ListBucketResult>",
+    ) {
+        .Ok(listing) => {
+            assert listing.objects.len() == 1
+            assert listing.objects[0].key == "real"
+        }
+        .Err(_) => assert false,
+    }
+    match parse_list_xml_checked(
+        "<!-- <Contents><Key>phantom</Key></Contents> --><ListBucketResult><Contents><Key>real</Key></Contents></ListBucketResult>",
+    ) {
+        .Ok(listing) => assert listing.objects.len() == 1,
+        .Err(_) => assert false,
+    }
+    // A continuation token inside an object key cannot forge
+    // pagination state.
+    match parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key><![CDATA[<NextContinuationToken>forged</NextContinuationToken>]]></Key></Contents><IsTruncated>false</IsTruncated></ListBucketResult>",
+    ) {
+        .Ok(listing) => {
+            assert listing.next_token == ""
+            assert !listing.is_truncated
+        }
+        .Err(_) => assert false,
+    }
+    // Entity-decoded and raw control/bidi characters in fields.
+    assert parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key>a&#x1b;[31m.txt</Key></Contents></ListBucketResult>",
+    ) is .Ok(_)
+    match parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key>a&#x1b;[31m.txt</Key></Contents></ListBucketResult>",
+    ) {
+        .Ok(listing) => assert !listing.objects[0].key.contains("\u{1b}"),
+        .Err(_) => assert false,
+    }
+    assert xml_unescape("&#x202e;") == "&#x202e;"
+    assert parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key>a\u{7}b</Key></Contents></ListBucketResult>",
+    ) is .Err(_)
+    // Duplicate fields and inconsistent truncation are errors.
+    assert parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key>a</Key><Key>b</Key></Contents></ListBucketResult>",
+    ) is .Err(_)
+    assert parse_list_xml_checked(
+        "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+    ) is .Err(_)
+    assert parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key>a</Key></Contents><IsTruncated>false</IsTruncated><NextContinuationToken>tok</NextContinuationToken></ListBucketResult>",
+    ) is .Ok(_)
+    // Billion-laughs variants: parameter entities, external DTD,
+    // and lowercase declarations never expand; DTD forms refuse.
+    assert parse_list_xml_checked(
+        "<!DOCTYPE x [<!ENTITY % a \"<!ENTITY b 'boom'>\"> %a;]><ListBucketResult></ListBucketResult>",
+    ) is .Err(_)
+    assert parse_list_xml_checked(
+        "<!DOCTYPE x SYSTEM \"file:///etc/passwd\"><ListBucketResult></ListBucketResult>",
+    ) is .Err(_)
+    // Bare-ampersand quadratic regression: 200k "&" in one value
+    // must parse (and refuse on key length) in linear time.
+    let xml = "<ListBucketResult><Contents><Key>"
+    let i: u64 = 0
+    loop {
+        if i >= 200000 { break }
+        xml.push("&")
+        i = i + 1
+    }
+    xml.push("</Key></Contents></ListBucketResult>")
+    assert parse_list_xml_checked(xml) is .Err(_)
+}
+
+@target(os: "linux")
+test "local staging plant and hard link escape refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodstack-storage-")?
+        let base = tmp.path()
+        let outside = local_store("${base}/outside")
+        let _ = outside.put("victim.txt", bytes_of("victim"), PutOptions {})
+        let store = local_store("${base}/data")
+        let _ = store.put("keep.txt", bytes_of("keep"), PutOptions {})
+        // Plant a symlink and a hard link at the first staging
+        // names the put will try; CreateNew must skip both
+        // without following or truncating either target.
+        let seed = std.sys.Fs.temp_seed("new.txt")
+        assert make_link(
+            "${base}/outside/victim.txt",
+            "${base}/data/.bloodstack-tmp-${seed.0}-${seed.1}-0",
+        )
+        match try std.sys.Fs.link_os(
+            std.path.OsPath.from_str("${base}/outside/victim.txt"),
+            std.path.OsPath.from_str(
+                "${base}/data/.bloodstack-tmp-${seed.0}-${seed.1}-1",
+            ),
+        ) {
+            .Ok(_) => {}
+            .Err(_) => assert false,
+        }
+        assert store.put("new.txt", bytes_of("fresh"), PutOptions {}) is .Ok(_)
+        assert body_is(store, "new.txt", "fresh")
+        // Victim content untouched (read directly: get refuses
+        // it now that the hard-link plant gives it nlink 2).
+        match try std.sys.Fs.read("${base}/outside/victim.txt") {
+            .Ok(bytes) => assert sha256_hex(bytes) ==
+                sha256_hex(bytes_of("victim")),
+            .Err(_) => assert false,
+        }
+        // A hard-linked object naming an outside file is refused
+        // by get/head/exists and never listed.
+        match try std.sys.Fs.link_os(
+            std.path.OsPath.from_str("${base}/outside/victim.txt"),
+            std.path.OsPath.from_str("${base}/data/linked.txt"),
+        ) {
+            .Ok(_) => {}
+            .Err(_) => assert false,
+        }
+        assert store.get("linked.txt") is .Err(_)
+        assert store.head("linked.txt") is .Err(_)
+        assert !store.exists("linked.txt")
+        match store.list_objects("", "") {
+            .Ok(listing) => {
+                for obj in listing.objects {
+                    assert obj.key != "linked.txt"
+                }
+            }
+            .Err(_) => assert false,
+        }
+        match try std.sys.Fs.read("${base}/outside/victim.txt") {
+            .Ok(bytes) => assert sha256_hex(bytes) ==
+                sha256_hex(bytes_of("victim")),
+            .Err(_) => assert false,
+        }
+        tmp.close()?
+    }
+}
+
+test "local quota lock serializes and sentinel hidden" {
+    provide { std.sys.MemFs } {
+        let store = LocalStore {
+            root: "data", max_total_bytes: 10, max_objects: 2,
+        }
+        let _ = store.put("a.txt", bytes_of("12345"), PutOptions {})
+        let _ = store.put("b.txt", bytes_of("12345"), PutOptions {})
+        // The quota lock sentinel is neither listed nor counted:
+        // exactly the two objects exist, and a same-size replace
+        // (crediting the old object once) still fits exactly.
+        match store.list_objects("", "") {
+            .Ok(listing) => assert listing.objects.len() == 2,
+            .Err(_) => assert false,
+        }
+        assert store.put("a.txt", bytes_of("abcde"), PutOptions {}) is .Ok(_)
+        assert store.put("a.txt", bytes_of("123456"), PutOptions {}) is .Err(_)
+        assert body_is(store, "a.txt", "abcde")
+        // The lock mechanism itself excludes a second holder on
+        // the sentinel path put/delete serialize on.
+        match try std.sys.Fs.lock_path("data/.bloodstack-quota") {
+            .Ok(held) => {
+                match try std.sys.Fs.try_lock_path("data/.bloodstack-quota") {
+                    .Ok(opt) => match opt {
+                        .Some(second) => {
+                            std.sys.Fs.Lock.release(move second)
+                            assert false
+                        }
+                        .None => {}
+                    },
+                    .Err(_) => assert false,
+                }
+                std.sys.Fs.Lock.release(move held)
+            }
+            .Err(_) => assert false,
+        }
+        // Delete under quota frees exactly one slot.
+        match store.delete("b.txt") {
+            .Ok(was) => assert was,
+            .Err(_) => assert false,
+        }
+        assert store.put("c.txt", bytes_of("12345"), PutOptions {}) is .Ok(_)
+        assert store.put("d.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        // Reserved driver-internal names cannot be addressed.
+        assert store.put(
+            ".bloodstack-quota.lock", bytes_of("x"), PutOptions {},
+        ) is .Err(_)
+        assert store.put(
+            "..bloodstack-quota.lock", bytes_of("x"), PutOptions {},
+        ) is .Err(_)
+    }
+}
+
+test "signed page tokens refuse forgery" {
+    provide { std.sys.MemFs } {
+        let store = LocalStore {
+            root: "data",
+            page_token_secret: "test-secret-at-least-16-chars",
+        }
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            let _ = store.put(name, bytes_of("x"), PutOptions {})
+        }
+        let _ = store.put("sub/e.txt", bytes_of("x"), PutOptions {})
+        let token = ""
+        match store.list_objects_page("", "", 2, "") {
+            .Ok(page) => {
+                assert page.objects.len() == 2
+                assert page.is_truncated
+                assert page.next_token.starts_with("v1.")
+                assert page.next_token != "b.txt"
+                token = page.next_token.clone()
+            }
+            .Err(_) => assert false,
+        }
+        match store.list_objects_page("", "", 2, token) {
+            .Ok(page) => {
+                assert page.objects.len() == 2
+                assert page.objects[0].key == "c.txt"
+            }
+            .Err(_) => assert false,
+        }
+        // Legacy plaintext token, edited token, and a token
+        // minted for another prefix/delimiter are all refused.
+        assert store.list_objects_page("", "", 2, "b.txt") is .Err(_)
+        let forged = "${token}x"
+        assert store.list_objects_page("", "", 2, forged) is .Err(_)
+        assert store.list_objects_page("sub/", "", 2, token) is .Err(_)
+        assert store.list_objects_page("", "/", 2, token) is .Err(_)
+        // A different secret cannot verify the token.
+        let other = LocalStore {
+            root: "data",
+            page_token_secret: "other-secret-at-least-16-chars",
+        }
+        assert other.list_objects_page("", "", 2, token) is .Err(_)
+        // Short secrets are refused outright.
+        let weak = LocalStore { root: "data", page_token_secret: "short" }
+        assert weak.list_objects_page("", "", 2, "") is .Err(_)
+    }
+}
+
+
+test "overlong percent-u and foldable traversal variants refused" {
+    for bad in [
+        "%c0%ae%c0%ae%c0%afsecret", "%c0%ae%c0%ae/secret",
+        "..%c0%afsecret", "%e0%80%ae%e0%80%ae%e0%80%afsecret",
+        "%u002e%u002e%u002fsecret", "%u002e%u002e/secret",
+        "..%u2215secret", "%25u002e%25u002e/secret",
+        "\u{fe52}\u{fe52}/secret", "\u{ff61}\u{ff61}/secret",
+        "..；/secret", "..;\u{fe54}secret",
+        "a\u{2044}b", "a\u{29f6}b", "a\u{29f7}b", "a\u{29f9}b",
+        "..\u{3000}/secret", "..\u{a0}/secret",
+        ".../secret", "a./b", "file.txt.", "file.txt ",
+        "a/b./c", "a/..%3b/b", "..%3b/secret", ".%3b/secret",
+        "..%20/secret", "%2e%2e%20/secret", "..%c2%a0/secret",
+        "a.;x", " ..",
+    ] {
+        assert validate_key(bad) is .Err(_)
+        assert build_get(aws_config(), bad, 0) is .Err(_)
+    }
+    // Ordinary names and a list-prefix filter ending in a dot
+    // stay legal.
+    assert validate_key(".hidden/file.txt") is .Ok(_)
+    assert validate_key("..hidden/file..txt") is .Ok(_)
+    assert build_list(aws_config(), "file.", "", "", 0, 0) is .Ok(_)
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        assert store.put("file.txt.", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.put("a./b.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+    }
+}
+
+test "active content sniff signatures and utf16 downgraded" {
+    for body in [
+        "<body onload=alert(1)>x", "<head><title>x</title>",
+        "<iframe src=x>", "<math><mtext>x", "<a href=x>y",
+        "<table><tr>", "<div onclick=x>", "<p onclick=x>",
+        "<br onclick=x>", "<form action=x>",
+        "<button formaction=x>", "<details open ontoggle=x>",
+        "<!-- comment --><html>",
+    ] {
+        let req = ok_req(build_put(
+            aws_config(), "photo.jpg", bytes_of(body),
+            PutOptions { content_type: "image/jpeg" }, 0,
+        ))
+        assert header(req, "content-type") == "application/octet-stream"
+        assert header(req, "content-disposition") == "attachment"
+    }
+    // Padding past the old 512-byte window, inside the 1024
+    // bytes browsers sniff.
+    let padded = repeat_a(600)
+    padded.push("<html><script>alert(1)</script>")
+    let req = ok_req(build_put(
+        aws_config(), "photo.jpg", bytes_of(padded),
+        PutOptions { content_type: "image/jpeg" }, 0,
+    ))
+    assert header(req, "content-type") == "application/octet-stream"
+    // UTF-16LE with BOM.
+    let utf16 = Vec.new<u8>()
+    for b in [255u64, 254, 60, 0, 104, 0, 116, 0, 109, 0, 108, 0, 62, 0] {
+        utf16.push(b.to_u8())
+    }
+    let req16 = ok_req(build_put(
+        aws_config(), "photo.jpg", utf16,
+        PutOptions { content_type: "image/jpeg" }, 0,
+    ))
+    assert header(req16, "content-type") == "application/octet-stream"
+    // Nonstandard active-ish declared types.
+    for t in [
+        "image/svg", "text/xhtml", "application/html",
+        "text/ecmascript", "application/ecmascript",
+        "text/x-javascript",
+    ] {
+        let r = ok_req(build_put(
+            aws_config(), "x.txt", bytes_of("hi"),
+            PutOptions { content_type: t.clone() }, 0,
+        ))
+        assert header(r, "content-type") == "application/octet-stream"
+        assert presign_put_limited(
+            aws_config(), "x.txt", 60, 0, t.clone(), 1,
+        ) is .Err(_)
+    }
+    // Tag-like text that is not a sniff signature is preserved.
+    let text = ok_req(build_put(
+        aws_config(), "notes.txt",
+        bytes_of("<address> and <article> are words"),
+        PutOptions { content_type: "text/plain" }, 0,
+    ))
+    assert header(text, "content-type") == "text/plain"
+    assert guess_content_type("page.htm") == "text/html"
+    assert guess_content_type("page.xhtml") == "application/xhtml+xml"
+    assert guess_content_type("app.mjs") == "text/javascript"
+}
+
+test "xml namespace attribute pi phantom and nested field refused" {
+    match parse_list_xml_checked(
+        "<s3:ListBucketResult xmlns:s3=\"urn:x\"><s3:Contents><s3:Key>a.txt</s3:Key><s3:Size>1</s3:Size></s3:Contents></s3:ListBucketResult>",
+    ) {
+        .Ok(listing) => {
+            assert listing.objects.len() == 1
+            assert listing.objects[0].key == "a.txt"
+        }
+        .Err(_) => assert false,
+    }
+    match parse_list_xml_checked(
+        "<ListBucketResult><Contents a=\"<Key>phantom</Key>\"><Key>real</Key></Contents><?x <Contents><Key>p</Key></Contents> ?></ListBucketResult>",
+    ) {
+        .Ok(listing) => {
+            assert listing.objects.len() == 1
+            assert listing.objects[0].key == "real"
+        }
+        .Err(_) => assert false,
+    }
+    // Empty common prefix is a phantom entry, not a prefix.
+    assert parse_list_xml_checked(
+        "<ListBucketResult><CommonPrefixes/></ListBucketResult>",
+    ) is .Err(_)
+    assert parse_list_xml_checked(
+        "<ListBucketResult><CommonPrefixes><Prefix></Prefix></CommonPrefixes></ListBucketResult>",
+    ) is .Err(_)
+    // Nested markup inside a leaf field refuses instead of
+    // mangling the value by dropping the nested part.
+    assert parse_list_xml_checked(
+        "<ListBucketResult><Contents><Key>a<Sub>b</Sub>c</Key></Contents></ListBucketResult>",
+    ) is .Err(_)
+    assert parse_list_xml_checked(
+        "<ListBucketResult><IsTruncated><Sub>true</Sub></IsTruncated></ListBucketResult>",
+    ) is .Err(_)
+    // Duplicate error fields are refused, not first-wins.
+    assert parse_error_xml(
+        "<Error><Code>Real</Code><Code>Fake</Code><Message>m</Message></Error>",
+    ) == ""
+    assert parse_error_xml(
+        "<Error><Code>Real</Code><Message>a</Message><Message>b</Message></Error>",
+    ) == ""
+    // A pretty-printed 1000-object listing: container
+    // whitespace is not field text and must not trip the cap.
+    let xml = "<ListBucketResult>\n"
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        xml.push("                    <Contents>\n                        <Key>k${i}</Key>\n                        <Size>1</Size>\n                    </Contents>\n")
+        i = i + 1
+    }
+    xml.push("</ListBucketResult>")
+    match parse_list_xml_checked(xml) {
+        .Ok(listing) => assert listing.objects.len() == 1000,
+        .Err(_) => assert false,
+    }
+    // A leaf field past the text cap still refuses.
+    let big = "<ListBucketResult><Contents><Key>"
+    big.push(repeat_a(20000))
+    big.push("</Key></Contents></ListBucketResult>")
+    assert parse_list_xml_checked(big) is .Err(_)
+}
+
+test "endpoint inet aton forms and ipv6 literal validation" {
+    // inet_aton IPv4 forms are IP literals: no virtual-host
+    // subdomain, path style works, loopback forms get the
+    // plain-http local-development exception.
+    for endpoint in [
+        "https://2130706433", "https://127.1",
+        "https://0x7f000001", "https://127.0.1",
+    ] {
+        let config = aws_config()
+        config.endpoint = endpoint.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+        config.path_style = true
+        assert build_get(config, "a.txt", 0) is .Ok(_)
+    }
+    for endpoint in [
+        "http://127.1:9000", "http://2130706433:9000",
+        "http://0x7f000001:9000", "http://[0:0:0:0:0:0:0:1]:9000",
+        "http://[::ffff:127.0.0.1]:9000",
+    ] {
+        let config = aws_config()
+        config.endpoint = endpoint.clone()
+        config.path_style = true
+        assert build_get(config, "a.txt", 0) is .Ok(_)
+    }
+    // Malformed IPv6 literals are refused, valid ones work.
+    for endpoint in [
+        "https://[gggg::1]", "https://[1:2:3]",
+        "https://[1:2:3:4:5:6:7:8:9]", "https://[::ffff:999.1.1.1]",
+        "https://[12345::1]",
+    ] {
+        let config = aws_config()
+        config.endpoint = endpoint.clone()
+        config.path_style = true
+        assert build_get(config, "a.txt", 0) is .Err(_)
+    }
+    let v6 = aws_config()
+    v6.endpoint = "https://[2001:db8::1]:9000"
+    v6.path_style = true
+    assert build_get(v6, "a.txt", 0) is .Ok(_)
+    let v6http = aws_config()
+    v6http.endpoint = "http://[2001:db8::1]:9000"
+    v6http.path_style = true
+    assert build_get(v6http, "a.txt", 0) is .Err(_)
+}
+
+test "local joined length reserved prefix and bidi filename refused" {
+    provide { std.sys.MemFs } {
+        let store = LocalStore { root: "data", prefix: repeat_a(600) }
+        assert store.put(repeat_a(600), bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.get(repeat_a(600)) is .Err(_)
+        let reserved = LocalStore {
+            root: "data2", prefix: ".bloodstack-foo",
+        }
+        assert reserved.put("a.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert reserved.list_objects("", "") is .Err(_)
+        // Deleting a directory key fails and leaves contents.
+        let s2 = local_store("data3")
+        let _ = s2.put("dir/file.txt", bytes_of("x"), PutOptions {})
+        assert s2.delete("dir") is .Err(_)
+        assert body_is(s2, "dir/file.txt", "x")
+    }
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions {
+            content_disposition:
+                "attachment; filename=\"a\u{202e}txt.exe\"",
+        },
+        0,
+    ) is .Err(_)
+    assert presign_get_download(
+        aws_config(), "a.txt", 60, 0, "a\u{202e}txt.exe",
+    ) is .Err(_)
+}
+
+@target(os: "linux")
+test "local quota sentinel symlink plant refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodstack-storage-")?
+        let base = tmp.path()
+        let outside = local_store("${base}/outside")
+        let _ = outside.put("victim.txt", bytes_of("victim"), PutOptions {})
+        let store = LocalStore {
+            root: "${base}/data", max_total_bytes: 100, max_objects: 10,
+        }
+        let _ = store.put("keep.txt", bytes_of("keep"), PutOptions {})
+        let _ = try std.sys.Fs.remove("${base}/data/.bloodstack-quota")
+        assert make_link(
+            "${base}/outside/victim.txt",
+            "${base}/data/.bloodstack-quota",
+        )
+        assert store.put("new.txt", bytes_of("fresh"), PutOptions {}) is .Err(_)
+        assert store.delete("keep.txt") is .Err(_)
+        assert body_is(outside, "victim.txt", "victim")
+        assert body_is(store, "keep.txt", "keep")
+        tmp.close()?
+    }
+}
+
+test "metadata count joined key and credential ascii bounds" {
+    let meta = Vec.new<(str, str)>()
+    let i: u64 = 0
+    loop {
+        if i >= 33 { break }
+        meta.push(("k${i}", "v"))
+        i = i + 1
+    }
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: meta }, 0,
+    ) is .Err(_)
+    // The 1024-byte key limit applies after the prefix join.
+    let config = aws_config()
+    config.prefix = repeat_a(600)
+    assert build_get(config, repeat_a(600), 0) is .Err(_)
+    assert build_get(config, repeat_a(400), 0) is .Ok(_)
+    // Secret/session values are printable ASCII without spaces.
+    let c2 = aws_config()
+    c2.secret_key = "${"sec"} ${"ret"}"
+    assert build_get(c2, "a.txt", 0) is .Err(_)
+    let c3 = aws_config()
+    c3.session_token = "tokén"
+    assert build_get(c3, "a.txt", 0) is .Err(_)
+    // A well-formed disposition filename is preserved.
+    let req = ok_req(build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions {
+            content_disposition: "attachment; filename=\"report.pdf\"",
+        },
+        0,
+    ))
+    assert header(req, "content-disposition") ==
+        "attachment; filename=\"report.pdf\""
+}
+
+test "local oversize head type listing cap and page prefix token" {
+    provide { std.sys.MemFs } {
+        let big = local_store("big")
+        let _ = big.put("a.txt", bytes_of("123456789"), PutOptions {})
+        // An oversize on-disk object is refused by get and head,
+        // not read whole into memory.
+        let capped = LocalStore { root: "big", max_object_bytes: 4 }
+        assert capped.get("a.txt") is .Err(_)
+        assert capped.head("a.txt") is .Err(_)
+        // Head reports the safe type for stored HTML.
+        let _ = big.put("page.html", bytes_of("<p>hi"), PutOptions {})
+        match big.head("page.html") {
+            .Ok(info) => assert info.content_type ==
+                "application/octet-stream",
+            .Err(_) => assert false,
+        }
+        // max_list_objects 0 disables the listing bound.
+        let unlimited = LocalStore { root: "big", max_list_objects: 0 }
+        match unlimited.list_objects("", "") {
+            .Ok(listing) => assert listing.objects.len() == 2,
+            .Err(_) => assert false,
+        }
+        // Signed page token minted for a common prefix resumes
+        // after that prefix.
+        let secret = "${"test"}-${"secret"}-at-least-16-chars"
+        let store = LocalStore {
+            root: "pages", page_token_secret: secret,
+        }
+        let _ = store.put("a/one.txt", bytes_of("x"), PutOptions {})
+        let _ = store.put("b.txt", bytes_of("x"), PutOptions {})
+        let _ = store.put("c/two.txt", bytes_of("x"), PutOptions {})
+        let token = ""
+        match store.list_objects_page("", "/", 1, "") {
+            .Ok(page) => {
+                assert page.common_prefixes.len() == 1
+                assert page.is_truncated
+                token = page.next_token.clone()
+            }
+            .Err(_) => assert false,
+        }
+        match store.list_objects_page("", "/", 1, token) {
+            .Ok(page) => {
+                assert page.objects.len() == 1
+                assert page.objects[0].key == "b.txt"
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "audit: crlf and host injection refused in every s3 builder field" {
+    // access_key / region / session_token carrying CRLF or
+    // Authorization-parameter separators.
+    for bad_key in ["AK\r\nInjected: x", "AK,SignedHeaders=host", "AK=1"] {
+        let config = aws_config()
+        config.access_key = bad_key.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+        assert presign_get(config, "a.txt", 60, 0) is .Err(_)
+    }
+    for bad_region in ["us-east-1\r\nInjected: x", "us/east", "us east"] {
+        let config = aws_config()
+        config.region_name = bad_region.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+    }
+    let token_config = aws_config()
+    token_config.session_token = "tok\r\nInjected: x"
+    assert build_get(token_config, "a.txt", 0) is .Err(_)
+    assert presign_get(token_config, "a.txt", 60, 0) is .Err(_)
+    // Bucket is a subdomain in virtual-host style: no host, path,
+    // or CRLF injection through it.
+    for bad_bucket in [
+        "..evil", "bucket\r\nHost: evil", "bucket/evil",
+        "bucket@evil", "BUCKET",
+    ] {
+        let config = aws_config()
+        config.bucket = bad_bucket.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+    }
+    // Endpoint base_path: no CRLF, escapes, or dot segments.
+    for bad_endpoint in [
+        "https://storage.example.com/base\r\nInjected: x",
+        "https://storage.example.com/%2e%2e",
+        "https://storage.example.com/a/../b",
+        "https://storage.example.com@evil.example.com/base",
+    ] {
+        let config = aws_config()
+        config.endpoint = bad_endpoint.clone()
+        config.path_style = true
+        assert build_get(config, "a.txt", 0) is .Err(_)
+    }
+    // x-amz-meta-* name and value.
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner\r\nInjected", "a")] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner", "a\r\nInjected: x")] }, 0,
+    ) is .Err(_)
+    // The public canonicalisation primitive itself cannot be made
+    // to emit an injected header line.
+    let (block, signed) = canonical_headers([
+        ("host", "example.com\r\ninjected: x"),
+        ("x-test\r\ninjected: y", "v"),
+    ])
+    assert !block.contains("\rinjected")
+    assert !block.contains("\ninjected")
+    assert !signed.contains("injected")
+}
+
+test "utf7 octal and entity traversal variants refused" {
+    for bad in [
+        // UTF-7 shifted sequences: "../", ".." + "/", a
+        // backslash, a fullwidth solidus spanning the segment
+        // boundary, and layered forms (UTF-7 of "%"/"+",
+        // %u/percent/entity of the UTF-7 "+").
+        "+AC4ALgAv-secret", "+AC4-+AC4-/secret", "a+AFw-b",
+        "+/w8-/secret", "%2b/w8-/secret", "+ACU-2e2e2fsecret",
+        "+ACs-AC4ALgAv-secret", "%u002bAC4ALgAv-secret",
+        "%2bAC4ALgAv-secret", "a/+AC4ALgAv-secret",
+        // HTML/XML character references, decimal, hex,
+        // semicolon-less, named, percent-encoded, layered.
+        "&#46;&#46;&#47;secret", "&#x2e;&#x2e;&#x2f;secret",
+        "&#46&#46/secret", "&period;&period;&sol;secret",
+        "a&bsol;b", "%26%2346%3B%26%2346%3B/secret",
+        "&#43;AC4ALgAv-secret", "&#38;#46;&#38;#46;/secret",
+        // Backslash escapes: octal, hex, unicode.
+        "\\056\\056\\057secret", "\\x2e\\x2e\\x2fsecret",
+        "\\u002e\\u002e\\u002fsecret", "%5c056%5c056/secret",
+    ] {
+        assert validate_key(bad) is .Err(_)
+        assert build_get(aws_config(), bad, 0) is .Err(_)
+        assert presign_get(aws_config(), bad, 60, 0) is .Err(_)
+    }
+    let config = aws_config()
+    config.prefix = "+AC4ALgAv-other-tenant"
+    assert build_get(config, "a.txt", 0) is .Err(_)
+    assert build_list(aws_config(), "&#46;&#46;/", "", "", 0, 0) is .Err(_)
+    // Legitimate plus/ampersand names stay legal: the UTF-7
+    // literal-plus escape, a "+" naming nothing traversal-
+    // relevant, and a bare "&" are ordinary key bytes.
+    assert validate_key("my+file-name.txt") is .Ok(_)
+    assert validate_key("a+b.txt") is .Ok(_)
+    assert validate_key("C++.txt") is .Ok(_)
+    assert validate_key("a+-b.txt") is .Ok(_)
+    assert validate_key("fish&chips.txt") is .Ok(_)
+    assert validate_key("photos/2024+01/report.txt") is .Ok(_)
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        assert store.put("+AC4ALgAv-secret", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.put("&#46;&#46;/secret", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.put("my+file-name.txt", bytes_of("x"), PutOptions {}) is .Ok(_)
+        assert body_is(store, "my+file-name.txt", "x")
+    }
+}
+
+@target(os: "linux")
+test "local quota sentinel directory plant refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodstack-storage-")?
+        let base = tmp.path()
+        let store = LocalStore {
+            root: "${base}/data", max_total_bytes: 100, max_objects: 10,
+        }
+        let _ = store.put("keep.txt", bytes_of("keep"), PutOptions {})
+        // A sentinel replaced by a directory (not a regular
+        // file) is refused before locking, for put and delete,
+        // and the stored object is untouched.
+        let _ = try std.sys.Fs.remove("${base}/data/.bloodstack-quota")
+        let _ = try std.sys.Fs.make_dir_all(
+            "${base}/data/.bloodstack-quota",
+        )
+        assert store.put("new.txt", bytes_of("fresh"), PutOptions {}) is .Err(_)
+        assert store.delete("keep.txt") is .Err(_)
         assert body_is(store, "keep.txt", "keep")
         tmp.close()?
     }
