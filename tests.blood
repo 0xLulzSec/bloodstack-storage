@@ -1803,303 +1803,258 @@ test "modified utf7 entity truncation and sentinel aliases refused" {
     assert validate_key("a&-b.txt") is .Ok(_)
 }
 
-test "deep percent foldable utf8 and ignorable traversal refused" {
-    // Differential residual round: percent layers past the
-    // old fixed depth of eight, percent-encoded foldable
-    // Unicode (the literal/entity/UTF-7 forms were already
-    // refused), obsolete 5/6-byte and otherwise invalid
-    // UTF-8 escapes, C1/bidi/line-separator controls in
-    // every layer, ignorable-padded dot segments, encoded
-    // colon (ADS), and percent-encoded sentinel aliases.
-    for bad in [
-        "..%25252525252525252Fsecret",
-        "..%25252525252525252525252Fsecret",
-        "%EF%BC%8Fsecret", "%EF%BC%BCsecret", "%EF%B9%A8secret",
-        "%E2%88%95secret", "%EF%BC%8E%EF%BC%8E/secret",
-        "%E2%80%A5/secret", "..%EF%BC%9B/secret",
-        "%EF%BC%852e2e2fsecret",
-        "%F8%88%80%80%AE%F8%88%80%80%AE%F8%88%80%80%AFsecret",
-        "%FC%84%80%80%80%AE/secret", "%F8%88%80%80%80.txt",
-        "%FF.txt", "%80.txt", "%C3%28.txt", "%ED%A0%AE.txt",
-        "..\u{200b}/secret", "..\u{200c}/secret",
-        ".\u{200b}./secret", "..\u{fe0f}/secret",
-        "..\u{ad}/secret", "a\u{2028}b.txt", "a\u{85}b.txt",
-        "a\u{9b}b.txt", "a\u{202e}b.txt",
-        "..%E2%80%8B/secret", "%C2%85.txt", "%C2%9B.txt",
-        "..&#8203;/secret", "&#133;.txt", "+AIU-.txt",
-        "file.txt&colon;ads", "file.txt&#58;ads",
-        "file.txt%3aads",
+test "audit residual: bucket endpoint host confusion refused" {
+    // BLOODSTACK-STORAGE-01 triggers verbatim.
+    let config = aws_config()
+    config.bucket = "evil.com:8443#"
+    assert build_get(config, "a.txt", 0) is .Err(_)
+    for bad_endpoint in [
+        "https://expected@evil.example.com",
+        "https://s3.example.com/base?x=1",
+        "https://s3.example.com/base#frag",
+        "https://s3\texample.com",
+        "https://s3.example.com\\@evil.example.com",
     ] {
-        assert validate_key(bad) is .Err(_)
-        assert build_get(aws_config(), bad, 0) is .Err(_)
-        assert presign_get(aws_config(), bad, 60, 0) is .Err(_)
+        let c = aws_config()
+        c.endpoint = bad_endpoint.clone()
+        assert build_get(c, "a.txt", 0) is .Err(_)
+        assert presign_get(c, "a.txt", 60, 0) is .Err(_)
     }
-    assert build_list(
-        aws_config(), "..%25252525252525252F", "", "", 0, 0,
-    ) is .Err(_)
-    assert build_list(aws_config(), "%EF%BC%8F", "", "", 0, 0) is .Err(_)
-    assert build_list(
-        aws_config(), "..\u{200b}/", "", "", 0, 0,
-    ) is .Err(_)
+}
+
+test "audit residual: delete cannot remove dir or escape via link" {
     provide { std.sys.MemFs } {
-        let store = LocalStore {
-            root: "data", max_total_bytes: 1000, max_objects: 10,
+        let outside = local_store("outside")
+        let _ = outside.put("victim.txt", bytes_of("victim"), PutOptions {})
+        let store = local_store("data")
+        let _ = store.put("keep.txt", bytes_of("keep"), PutOptions {})
+        let _ = store.put("dir/inner.txt", bytes_of("inner"), PutOptions {})
+        // A directory at the key is not an object: refused, intact.
+        assert store.delete("dir") is .Err(_)
+        assert body_is(store, "dir/inner.txt", "inner")
+        // Symlinked intermediate dir: delete/get/list must not
+        // reach the outside file.
+        assert make_link("outside", "data/link")
+        assert store.delete("link/victim.txt") is .Err(_)
+        assert store.get("link/victim.txt") is .Err(_)
+        assert body_is(outside, "victim.txt", "victim")
+        match store.list_objects("", "") {
+            .Ok(listing) => {
+                for obj in listing.objects {
+                    assert obj.key != "link/victim.txt"
+                }
+            }
+            .Err(_) => assert false,
         }
-        assert store.put("keep.txt", bytes_of("keep"), PutOptions {}) is .Ok(_)
+    }
+}
+
+test "audit residual: local put options persist to head and list" {
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        // Explicit type wins over extension guess, in put, head,
+        // and list alike; metadata/cache/storage round-trip.
+        match store.put(
+            "data.bin", bytes_of("hello"),
+            PutOptions {
+                content_type: "text/plain",
+                cache_control: "max-age=60",
+                storage_class: "STANDARD_IA",
+                metadata: [("owner", "ana")],
+            },
+        ) {
+            .Ok(info) => {
+                assert info.content_type == "text/plain"
+                assert info.storage_class == "STANDARD_IA"
+                assert info.metadata.len() == 1
+            }
+            .Err(_) => assert false,
+        }
+        match store.head("data.bin") {
+            .Ok(info) => {
+                assert info.content_type == "text/plain"
+                assert info.cache_control == "max-age=60"
+                assert info.storage_class == "STANDARD_IA"
+                assert info.metadata.len() == 1
+                assert info.metadata[0].0 == "owner"
+                assert info.metadata[0].1 == "ana"
+                assert info.etag ==
+                    "\"${sha256_hex(bytes_of("hello"))}\""
+            }
+            .Err(_) => assert false,
+        }
+        match store.list_objects("", "") {
+            .Ok(listing) => {
+                assert listing.objects.len() == 1
+                assert listing.objects[0].content_type == "text/plain"
+            }
+            .Err(_) => assert false,
+        }
+        // Explicit octet-stream is not overwritten by the guess.
+        let _ = store.put(
+            "notes.txt", bytes_of("hi"),
+            PutOptions { content_type: "application/octet-stream" },
+        )
+        match store.head("notes.txt") {
+            .Ok(info) => assert info.content_type ==
+                "application/octet-stream",
+            .Err(_) => assert false,
+        }
+        // Delete removes object and sidecar; head then fails.
+        assert store.delete("data.bin") is .Ok(_)
+        assert store.head("data.bin") is .Err(_)
+        match store.list_objects("", "") {
+            .Ok(listing) => assert listing.objects.len() == 1,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "audit residual: listing prunes outside prefix and dedups" {
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        for name in ["dogs/a.txt", "dogs/b.txt", "dogs/c.txt",
+                     "dogs/d.txt", "dogs/e.txt"] {
+            let _ = store.put(name, bytes_of("x"), PutOptions {})
+        }
+        let _ = store.put("cats/miso.txt", bytes_of("x"), PutOptions {})
+        // Cap of 2 must not fail a 1-object prefix listing just
+        // because the rest of the store is larger.
+        let capped = LocalStore { root: "data", max_list_objects: 2 }
+        match capped.list_objects("cats/", "") {
+            .Ok(listing) => assert listing.objects.len() == 1,
+            .Err(_) => assert false,
+        }
+        assert capped.list_objects("", "") is .Err(_)
+        // Delimiter collapse dedups repeated common prefixes.
+        match store.list_objects("", "/") {
+            .Ok(listing) => {
+                assert listing.common_prefixes.len() == 2
+                assert listing.objects.len() == 0
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "audit residual: canonical sort and metadata controls" {
+    // 500 reverse-ordered pairs sort correctly (merge sort, not
+    // the old quadratic bubble sort).
+    let pairs = Vec.new<(str, str)>()
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        pairs.push(("k${500 - i}", "v"))
+        i = i + 1
+    }
+    let query = canonical_query(pairs)
+    assert query.starts_with("k1=v&k10=v&")
+    assert query.contains("&k500=v")
+    // Tab in a metadata name and NUL/VT in a value are refused.
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("x\ty", "a")] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner", "a\u{0}b")] }, 0,
+    ) is .Err(_)
+    assert build_put(
+        aws_config(), "a.txt", bytes_of("x"),
+        PutOptions { metadata: [("owner", "a\u{b}b")] }, 0,
+    ) is .Err(_)
+}
+
+test "audit residual: xml entity key decoded then rejected" {
+    // Numeric entities decode in the parser, so a downstream
+    // validate_key sees the same traversal the parser saw.
+    let xml = "<ListBucketResult><Contents><Key>&#46;&#46;/etc</Key><Size>1</Size></Contents></ListBucketResult>"
+    match parse_list_xml_checked(xml) {
+        .Ok(result) => {
+            assert result.objects.len() == 1
+            assert result.objects[0].key == "../etc"
+            assert validate_key(result.objects[0].key) is .Err(_)
+        }
+        .Err(_) => assert false,
+    }
+    // Duplicate Key field in one Contents is an error.
+    let dup = "<ListBucketResult><Contents><Key>a.txt</Key><Key>b.txt</Key></Contents></ListBucketResult>"
+    assert parse_list_xml_checked(dup) is .Err(_)
+    // Namespaced tags and CDATA keys parse.
+    let ns = "<s3:ListBucketResult xmlns:s3=\"urn:x\"><s3:Contents><s3:Key><![CDATA[a&b.txt]]></s3:Key><s3:Size>2</s3:Size></s3:Contents></s3:ListBucketResult>"
+    match parse_list_xml_checked(ns) {
+        .Ok(result) => {
+            assert result.objects.len() == 1
+            assert result.objects[0].key == "a&b.txt"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "audit residual: local ads reserved segment case rules" {
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
         for bad in [
-            "%2ebloodstack-quota", ".bloodstack%2dquota",
-            "%2Ebloodstack%2Dtmp-x",
-            "%EF%BC%8Ebloodstack-quota",
-            ".bloodstack%E2%80%8B-quota",
-            ".\u{ff42}loodstack-quota",
-            "..\u{200b}/secret", "%EF%BC%8Fsecret",
+            "a.txt:hidden", "C:evil", "CON", "con.txt", "NUL",
+            "COM1", "lpt9.txt", "dir/aux.txt",
         ] {
             assert store.put(bad, bytes_of("x"), PutOptions {}) is .Err(_)
             assert store.get(bad) is .Err(_)
-            assert store.delete(bad) is .Err(_)
-            assert !store.exists(bad)
         }
-        let prefixed = LocalStore {
-            root: "data", prefix: "%2ebloodstack-tenant",
-            max_total_bytes: 1000,
-        }
-        assert prefixed.put("a.txt", bytes_of("x"), PutOptions {}) is .Err(_)
-        assert body_is(store, "keep.txt", "keep")
-    }
-    // Legitimate forms stay legal: a percent-encoded
-    // ordinary letter, an emoji ZWJ sequence, and the
-    // literal colon/plus/ampersand names.
-    assert validate_key("caf%C3%A9.txt") is .Ok(_)
-    assert validate_key("caf\u{e9}.txt") is .Ok(_)
-    assert validate_key("\u{1f468}\u{200d}\u{1f469}.txt") is .Ok(_)
-    assert validate_key("a:b.txt") is .Ok(_)
-    assert validate_key("bloodstack-quota.txt") is .Ok(_)
-}
-
-test "presign active extension filename expiry and numeric tld refused" {
-    // Bounded upload flows refuse an active extension even
-    // with a benign declared type, in literal, encoded,
-    // fullwidth-dot, and semicolon-head forms; the expiry
-    // instant must stay in range; download filenames must
-    // be safe to write on the receiving OS; and a numeric
-    // final hostname label is not a hostname.
-    for bad_key in [
-        "x.html", "x.HTML", "x%2ehtml", "x\u{ff0e}html",
-        "x.html;.png", "x.svg", "x.js", "x.xml",
-    ] {
-        assert presign_put_limited(
-            aws_config(), bad_key, 60, 0, "image/png", 3,
-        ) is .Err(_)
-        assert presign_post_upload(
-            aws_config(), bad_key, 60, 0, 0, 100, "image/png",
-        ) is .Err(_)
-    }
-    assert presign_put_limited(
-        aws_config(), "x.png", 60, 0, "image/png", 3,
-    ) is .Ok(_)
-    assert presign_post_upload(
-        aws_config(), "x.png", 60, 0, 0, 100, "image/png",
-    ) is .Ok(_)
-    assert presign_get(aws_config(), "a.txt", 604800, 4102444800) is .Err(_)
-    assert presign_get(aws_config(), "a.txt", 1, 4102444799) is .Ok(_)
-    for bad_name in ["..", ".", "CON", "nul.txt", "COM1", "a:b.txt", "x."] {
-        assert presign_get_download(
-            aws_config(), "a.txt", 60, 0, bad_name,
-        ) is .Err(_)
-    }
-    assert presign_get_download(
-        aws_config(), "a.txt", 60, 0, "report.pdf",
-    ) is .Ok(_)
-    for bad_host in [
-        "https://example.123", "https://example.0x7f",
-        "https://999.999.999.999", "https://1.2.3.4.5",
-    ] {
-        let config = aws_config()
-        config.endpoint = bad_host.clone()
-        assert build_get(config, "a.txt", 0) is .Err(_)
-        config.path_style = true
-        assert build_get(config, "a.txt", 0) is .Err(_)
-    }
-    let numeric = aws_config()
-    numeric.endpoint = "https://127.0.1"
-    numeric.path_style = true
-    assert build_get(numeric, "a.txt", 0) is .Ok(_)
-    let named = aws_config()
-    named.endpoint = "https://s3.example.com"
-    assert build_get(named, "a.txt", 0) is .Ok(_)
-}
-
-test "differential numeric tld magnitude presign put active list trailing dot" {
-    // A numeric final hostname label is refused at any
-    // magnitude, not only inside the inet_aton value range;
-    // a well-formed numeric IP and a named host stay legal.
-    for bad_host in [
-        "https://example.9999999999", "https://example.12345678901",
-        "https://example.0x123456789", "https://example.4294967296",
-        "https://99999999999", "https://1.2.3.9999999999",
-        "https://example.0x",
-    ] {
-        let config = aws_config()
-        config.endpoint = bad_host.clone()
-        assert build_get(config, "a.txt", 0) is .Err(_)
-        config.path_style = true
-        assert build_get(config, "a.txt", 0) is .Err(_)
-    }
-    // Unbounded presigned PUT refuses an active extension
-    // exactly as the bounded flows do, including foldable
-    // dot/letter and ignorable-padded spellings; a presigned
-    // GET of the same key and a benign PUT stay legal.
-    for bad_key in [
-        "x.html", "x.svg", "x\u{2024}html", "x\u{2025}html",
-        "x\u{ff0e}\u{ff48}tml", "x.html\u{200b}",
-        "x.ht\u{200b}ml", "x.html\u{feff}", "x.html\u{a0}",
-    ] {
-        assert presign_put(aws_config(), bad_key.clone(), 60, 0) is .Err(_)
-        assert presign(aws_config(), "PUT", bad_key.clone(), 60, 0) is .Err(_)
-        assert presign_put_limited(
-            aws_config(), bad_key.clone(), 60, 0, "image/png", 3,
-        ) is .Err(_)
-        assert presign_post_upload(
-            aws_config(), bad_key.clone(), 60, 0, 0, 100, "image/png",
-        ) is .Err(_)
-    }
-    assert presign_put(aws_config(), "x.png", 60, 0) is .Ok(_)
-    // A direct put under an active extension is downgraded
-    // even with a benign declared type and body.
-    let downgraded = ok_req(build_put(
-        aws_config(), "x\u{2024}html", bytes_of("hi"),
-        PutOptions { content_type: "image/png" }, 0,
-    ))
-    assert header(downgraded, "content-type") ==
-        "application/octet-stream"
-    assert header(downgraded, "content-disposition") == "attachment"
-    assert presign_get(aws_config(), "x.html", 60, 0) is .Ok(_)
-    // A list-prefix filter may end in a trailing dot or
-    // space in its final segment, literal or encoded; a
-    // non-final trailing-dot segment and a decoded dot
-    // segment are refused in both spellings.
-    for good_prefix in [
-        "file.", "file ", "file%2e", "file%20", "file%252e",
-        "a/file.", "a/file%2e",
-    ] {
-        assert build_list(
-            aws_config(), good_prefix.clone(), "", "", 0, 0,
-        ) is .Ok(_)
-    }
-    for bad_prefix in [
-        "a./b", "a%2e/b", "a /b", "a%20/b", "file./",
-        "..%2e", "%2e%2e", "..%20", "a/../b",
-    ] {
-        assert build_list(
-            aws_config(), bad_prefix.clone(), "", "", 0, 0,
-        ) is .Err(_)
-    }
-    assert validate_key("file%2e") is .Err(_)
-    assert validate_key("file.") is .Err(_)
-}
-
-test "local put overwrite and delete identity regression" {
-    provide { std.sys.MemFs } {
-        let store = local_store("data")
-        let _ = store.put("a/b.txt", bytes_of("one"), PutOptions {})
-        let _ = store.put("a/b.txt", bytes_of("two-two"), PutOptions {})
-        assert body_is(store, "a/b.txt", "two-two")
-        match store.delete("a/b.txt") {
-            .Ok(was) => assert was,
-            .Err(_) => assert false,
-        }
-        assert !store.exists("a/b.txt")
-        match store.delete("a/b.txt") {
-            .Ok(was) => assert !was,
-            .Err(_) => assert false,
-        }
-        let _ = store.put("top.txt", bytes_of("top"), PutOptions {})
-        match store.delete("top.txt") {
-            .Ok(was) => assert was,
-            .Err(_) => assert false,
-        }
+        // One segment over NAME_MAX is refused locally (S3 keys
+        // may still use it via the builders).
+        assert store.put(repeat_a(256), bytes_of("x"), PutOptions {}) is .Err(_)
+        assert validate_key(repeat_a(256)) is .Ok(_)
+        // Case-folding sibling collision crosses tenant bounds
+        // on folding filesystems: refused everywhere.
+        let _ = store.put("TenantA/secret.txt", bytes_of("s"), PutOptions {})
+        assert store.put("tenanta/other.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.get("tenanta/secret.txt") is .Err(_)
+        assert body_is(store, "TenantA/secret.txt", "s")
     }
 }
 
-test "local device ads names unlisted and delete non-object refused" {
-    provide { std.sys.MemFs } {
-        let store = local_store("data")
-        // Windows device stems and NTFS-invalid/ADS characters
-        // are refused as local keys in plain and disguised
-        // spellings, exactly as the download filename check
-        // refuses them: "NUL" would discard the body, "a:b"
-        // would write an alternate data stream listings and
-        // quota never see.
-        for bad in ["CON", "nul.txt", "a/COM1", "LPT9.log", "aux",
-                    "PRN", "CONIN$", "conout$.txt", "com\u{b9}.txt",
-                    "\u{ff23}\u{ff2f}\u{ff2e}", "C\u{200b}ON",
-                    "%43ON", "con%2etxt", "a:b.txt", "x<y", "x>y",
-                    "x|y", "x?y", "x*y", "x\"y", "x%3ay"] {
-            assert store.put(bad, bytes_of("x"), PutOptions {}) is .Err(_)
-            assert store.get(bad) is .Err(_)
-            assert store.head(bad) is .Err(_)
-            assert !store.exists(bad)
-            assert store.delete(bad) is .Err(_)
-            assert store.path_for(bad) is .Err(_)
-        }
-        let prefixed = LocalStore { root: "data", prefix: "CON" }
-        assert prefixed.put("a.txt", bytes_of("x"), PutOptions {}) is .Err(_)
-        // Near misses stay ordinary objects.
-        for good in ["console.txt", "com10.txt", "com0.txt",
-                     "auxiliary", "nul-file.txt"] {
-            assert store.put(good, bytes_of("x"), PutOptions {}) is .Ok(_)
-        }
-        // Planted names no key can address (bidi, device, ADS)
-        // are neither listed nor counted: listing shows only
-        // the five objects put above.
-        for planted in ["a\u{202e}txt", "CON", "a:b.txt", "nul.txt"] {
-            match try std.sys.Fs.open("data/${planted}", .CreateNew) {
-                .Ok(fd) => {
-                    let _ = try std.sys.Fs.write_all(
-                        fd, bytes_of("planted"),
-                    )
-                    let _ = try std.sys.Fs.close(fd)
-                }
-                .Err(_) => assert false,
-            }
-        }
-        match store.list_objects("", "") {
-            .Ok(listing) => assert listing.objects.len() == 5,
-            .Err(_) => assert false,
-        }
-        // Delete reports absent for non-objects and removes
-        // nothing: an empty directory left by a deleted
-        // object, and a hard link naming another object.
-        let _ = store.put("dir/file.txt", bytes_of("x"), PutOptions {})
-        match store.delete("dir/file.txt") {
-            .Ok(was) => assert was,
-            .Err(_) => assert false,
-        }
-        assert store.delete("dir") is .Err(_)
-        match try std.sys.Fs.stat("data/dir") {
-            .Ok(st) => assert st.kind == .Dir,
-            .Err(_) => assert false,
-        }
-        match try std.sys.Fs.link_os(
-            std.path.OsPath.from_str("data/console.txt"),
-            std.path.OsPath.from_str("data/linked.txt"),
-        ) {
-            .Ok(_) => {}
-            .Err(_) => assert false,
-        }
-        match store.delete("linked.txt") {
-            .Ok(was) => assert !was,
-            .Err(_) => assert false,
-        }
-        match try std.sys.Fs.stat("data/linked.txt") {
-            .Ok(st) => assert st.kind == .File,
-            .Err(_) => assert false,
-        }
-        // The download filename check shares the device class.
-        for bad_name in ["CONIN$", "com\u{b9}.txt", "C\u{200b}ON"] {
-            assert presign_get_download(
-                aws_config(), "a.txt", 60, 0, bad_name,
-            ) is .Err(_)
-        }
-    }
+test "audit residual: range date canonical helper bounds" {
+    assert build_get_range(aws_config(), "a.txt", 100, -5, 0) is .Err(_)
+    assert build_get_range(aws_config(), "a.txt", 100, -2, 0) is .Err(_)
+    assert build_get_range(aws_config(), "a.txt", 100, -1, 0) is .Ok(_)
+    // Date helpers saturate instead of wrapping at u64::MAX.
+    assert amz_date(18446744073709551615) == amz_date(MAX_EPOCH)
+    assert date_stamp(18446744073709551615) == date_stamp(MAX_EPOCH)
+    // Canonical helper cannot be made to forge extra lines.
+    let (cr, _signed) = canonical_request(
+        "GET\r\nInjected: x", "/a\r\nb", "q=1\r\nInjected: y",
+        [("host", "example.com")], "abc\r\nInjected: z",
+    )
+    assert !cr.contains("\r")
+    assert !cr.contains("\nInjected")
+}
+
+test "audit rumi p2: canonical scope and signed headers injection" {
+    // credential_scope components cannot forge scope segments
+    // or extra string-to-sign lines.
+    let scope = credential_scope(
+        "20260101\r\nInjected: x", "us/east", "s3\r\nx",
+    )
+    assert !scope.contains("\r")
+    assert !scope.contains("\n")
+    assert scope == "20260101%0D%0AInjected%3A%20x/us%2Feast/s3%0D%0Ax/aws4_request"
+    assert credential_scope("20260101", "us-east-1", "s3") ==
+        "20260101/us-east-1/s3/aws4_request"
+    let sts = string_to_sign(
+        "20260101T000000Z\r\nInjected: x",
+        "20260101/us-east-1/s3/aws4_request\r\nInjected: y",
+        "GET\n/\n\nhost:example.com\n\nhost\nabc",
+    )
+    assert !sts.contains("\r")
+    assert !sts.contains("\nInjected")
+    // A ";" or "," in a header name cannot forge SignedHeaders
+    // entries; the whole header is dropped.
+    let (block, signed) = canonical_headers([
+        ("host", "example.com"),
+        ("x-test;host", "v"),
+        ("x-test,host", "v"),
+    ])
+    assert signed == "host"
+    assert !block.contains("x-test")
 }

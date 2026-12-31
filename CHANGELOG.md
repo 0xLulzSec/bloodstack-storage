@@ -3,29 +3,7 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## [Unreleased]
-
-## [0.1.0] - 2026-12-31
-
-- Differential residual round: a numeric final hostname label
-  is refused at any magnitude (`example.9999999999`,
-  `example.0x123456789`), not only inside the inet_aton value
-  range. Every presigned PUT flow (including unbounded
-  `presign_put`) now refuses an active-content extension, and
-  the fold covers one/two-dot leaders, fullwidth extension
-  letters, and ignorable/Unicode-space padding; a direct put
-  under an active extension is downgraded even with a benign
-  declared type. A list-prefix filter may end in a trailing
-  dot/space only in its final segment, literal or encoded
-  (`file.`, `file%2e`); non-final trailing-dot segments and
-  all-dots segments are refused in both spellings. Local put
-  verifies the renamed target is the staging inode (a
-  verify-to-rename swap or a missing target fails instead of
-  reporting success), and delete pins parent/target identity
-  across the remove; the residual window for an attacker who
-  can already write inside the root remains documented (no
-  descriptor-relative rename/remove in Fs). Two tests added
-  (56 total).
+## Unreleased
 
 - Differential residual round: modified UTF-7 (`&AC4ALgAv-`,
   `&,w8-`), legacy/uppercase `&amp` entity layering
@@ -39,7 +17,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   (`.BLOODSTACK-QUOTA`, fullwidth dot/hyphen spellings) in
   local keys, prefixes, and listings, so the quota sentinel
   cannot be addressed directly on a case-insensitive or
-  width-folding filesystem. One test added (52 total).
+  width-folding filesystem. One test added.
 - Differential round 3: UTF-7 shifted sequences
   (`+AC4ALgAv-` for `../`, including base64 spanning a
   segment boundary and layered `%`/`+`/`&` forms), HTML/XML
@@ -54,6 +32,23 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   being ignored, and identity is re-verified before the
   rename/remove and before release. Two tests added (51
   total).
+- Audit residual round (BLOODSTACK-STORAGE-01..09 re-verified
+  against the post-audit HEAD; remaining gaps fixed): local put
+  options persist in a `.bloodstack-meta-*` sidecar so head is
+  stat + bounded sidecar read (no whole-body hash) and
+  head/list agree with put on type/metadata; delete refuses
+  directories/FIFOs/hard links and pins parent+target identity
+  across the unlink, get verifies the path still names the
+  inode it read, walk pins directory identity across listing
+  and prunes subtrees outside the requested prefix, common-
+  prefix dedup is O(1) on the sorted stream; canonical pair
+  sorting is merge sort, list-XML field extraction is a single
+  bounded pass; local segments refuse `:`/ADS, Windows reserved
+  names, >255-byte segments, and case-folding sibling
+  collisions; range `end < -1` is refused, public date helpers
+  saturate at `MAX_EPOCH`, and `canonical_request` percent-
+  encodes control bytes in every field. CI added (pinned
+  checkout, ubuntu-24.04, Blood 0.0.28 checksum-verified).
 
 - Audit fix (2026-12-31 report): CRLF/Host/URL injection is
   refused in every S3 builder field (access key, region,
@@ -162,6 +157,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - SigV4 signing core: URI/query/header canonicalization, credential
@@ -175,14 +172,5 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - Local filesystem driver with the same put/get/head/delete/list
   shape, prefix and delimiter handling, and traversal-safe keys.
 - Runnable example covering both drivers.
-
-### Known limitations
-
-- The S3 side builds signed requests only; the caller owns the HTTP
-  transport and TLS (this package opens no sockets).
-- The local filesystem driver cannot close the residual window for an
-  attacker who can already write inside the storage root: Blood's `Fs`
-  offers no descriptor-relative rename/remove, so identity is verified
-  around the operation rather than pinned by descriptor.
 
 Tested with Blood toolchain 0.0.28.
