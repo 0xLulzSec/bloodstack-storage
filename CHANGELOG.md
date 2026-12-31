@@ -5,6 +5,20 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- Traversal/symlink hardening: S3 keys, `Config.prefix`, list
+  prefixes, local keys, and `LocalStore.prefix` now reject `.` /
+  `..` / empty segments, leading slashes, backslashes, and control
+  characters (one trailing slash remains legal on S3 keys and list
+  prefixes), and the 1024-byte key limit applies after the prefix
+  is joined. The local driver lstat-checks every existing component
+  below the root and rejects symlinks instead of following them
+  (intermediate, final, dangling, and via the store prefix), never
+  lists them, and opens `get` with `O_NOFOLLOW` semantics; the
+  operator-chosen root itself may still be a symlink. Negative
+  tests cover traversal and symlink escape on MemFs and on the host
+  filesystem, with an outside-root sentinel verified untouched.
+  `test_caps: [.Fs, .Env]` added for the host-filesystem test; the
+  library `caps` remain `[]`.
 - Library shape for registry listing (bloodbank): removed `entry` from the
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned

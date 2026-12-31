@@ -102,11 +102,26 @@ GET and a presigned URL.
 
 ## Local filesystem driver
 
-Same operations, backed by a directory. Keys map to paths under the
-root; `.` / `..` segments and backslashes are rejected so a key can
-never escape it. Delete is idempotent, list is sorted by key and
-honors prefix plus delimiter the way S3 does, and etags are the
-quoted SHA-256 of the content.
+Same operations, backed by a directory. Keys and the store prefix
+map to paths under the root; `.` / `..` / empty segments, leading
+slashes, backslashes, and control characters are rejected in both,
+so neither a key nor a tenant-derived prefix can escape the root.
+Symlinks below the root are rejected, not followed: every existing
+component of prefix + key is lstat-checked before an operation, a
+symlink anywhere in that path (intermediate directory, final file,
+or dangling) fails it, listing never recurses into or reports a
+symlink, and `get` opens with `O_NOFOLLOW` semantics. The root
+itself is operator-chosen and may be a symlink. Delete is
+idempotent, list is sorted by key and honors prefix plus delimiter
+the way S3 does, and etags are the quoted SHA-256 of the content.
+
+The S3 builders apply the same segment rules to keys and to
+`Config.prefix` (a single trailing slash stays legal on keys, for
+folder markers, and on list prefixes), and the 1024-byte key limit
+is checked after the prefix is joined. Dot segments are rejected
+even though S3 keys are opaque, because browsers and proxies
+normalize them — which could move a presigned URL outside the
+prefix it was signed for.
 
 ```blood
 let store = bloodstack_storage.local_store("data")
@@ -131,12 +146,19 @@ config.
 - The local driver stores no metadata sidecar: content type is
   guessed from the key on head/list, and etags are SHA-256 based
   rather than MD5 based.
+- Local symlink checks are check-then-use for intermediate
+  directories: an attacker who can rename a directory inside the
+  root between the check and the operation could still redirect
+  it (the `Fs` capability has no descriptor-relative mutation).
+  Keep the root writable only by the service account. Hard links
+  to files outside the root are indistinguishable from regular
+  files and are not detected.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 19 tests, including published SigV4 vectors
+blood test    # 23 tests, including published SigV4 vectors
 cd examples && blood run     # example: signed requests, presigned URL, local driver
 ```
 

@@ -297,3 +297,230 @@ test "local driver prefix" {
         }
     }
 }
+
+fn repeat_a(n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push("a")
+        i = i + 1
+    }
+    out
+}
+
+test "s3 keys and prefixes reject traversal segments" {
+    for bad in [
+        "../x", "a/../x", "./x", "a/./x", "a//b", "a\\..\\x", "..", ".",
+        "a/..", "/abs", "a\tb", "a\u{1}b",
+    ] {
+        assert build_get(aws_config(), bad, 0) is .Err(_)
+        assert build_head(aws_config(), bad, 0) is .Err(_)
+        assert build_delete(aws_config(), bad, 0) is .Err(_)
+        assert build_put(aws_config(), bad, bytes_of("x"), PutOptions {}, 0) is .Err(_)
+        assert presign_get(aws_config(), bad, 60, 0) is .Err(_)
+        assert presign_put(aws_config(), bad, 60, 0) is .Err(_)
+        assert validate_key(bad) is .Err(_)
+    }
+    for bad_prefix in [
+        "../tenant-lain", "a/../../x", "/abs", "a\\..\\x", "a//b",
+        "a/./b", "..", "tenant//", "tenant/.", "/",
+    ] {
+        let config = aws_config()
+        config.prefix = bad_prefix.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+        assert build_put(config, "a.txt", bytes_of("x"), PutOptions {}, 0) is .Err(_)
+        assert build_delete(config, "a.txt", 0) is .Err(_)
+        assert presign_get(config, "a.txt", 60, 0) is .Err(_)
+        assert build_list(config, "", "", "", 0, 0) is .Err(_)
+    }
+    for bad_list in ["../x", "a/../x", "./x", "/abs", "a//b", "a\\b"] {
+        assert build_list(aws_config(), bad_list, "", "", 0, 0) is .Err(_)
+    }
+    // The 1024-byte limit applies after the prefix is joined.
+    let long_config = aws_config()
+    long_config.prefix = repeat_a(1020)
+    assert build_get(long_config, "abc", 0) is .Ok(_)
+    assert build_get(long_config, "abcd", 0) is .Err(_)
+    assert presign_get(long_config, "abcd", 60, 0) is .Err(_)
+    // Legitimate shapes still work: nested key, folder marker,
+    // trailing-slash and nested prefixes, partial list prefix.
+    assert build_get(aws_config(), "a/b.txt", 0) is .Ok(_)
+    assert build_put(aws_config(), "folder/", bytes_of(""), PutOptions {}, 0) is .Ok(_)
+    let slash_config = aws_config()
+    slash_config.prefix = "tenant-7/"
+    assert ok_req(build_get(slash_config, "a.txt", 0)).path == "/tenant-7/a.txt"
+    let nested_config = aws_config()
+    nested_config.prefix = "tenant-7/sub"
+    assert ok_req(build_get(nested_config, "a.txt", 0)).path == "/tenant-7/sub/a.txt"
+    assert build_list(aws_config(), "cats/", "/", "", 0, 0) is .Ok(_)
+    assert build_list(aws_config(), "cat", "", "", 0, 0) is .Ok(_)
+}
+
+fn body_is(store: LocalStore, key: str, expected: str) -> bool
+    needs { std.sys.Fs }
+{
+    match store.get(key) {
+        .Ok(bytes) => sha256_hex(bytes) == sha256_hex(bytes_of(expected)),
+        .Err(_) => false,
+    }
+}
+
+fn make_link(target: str, link: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.symlink(target, link) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+test "local prefix rejects traversal and leaves sentinel untouched" {
+    provide { std.sys.MemFs } {
+        let outside = local_store("outside")
+        let _ = outside.put("secret.txt", bytes_of("secret"), PutOptions {})
+        for bad_prefix in [
+            "../outside", "a/../../outside", "/abs", "a\\..\\outside",
+            "a//b", "a/./b", "..", ".", "tenant//", "/",
+        ] {
+            let store = LocalStore { root: "data", prefix: bad_prefix.clone() }
+            assert store.put("secret.txt", bytes_of("evil"), PutOptions {}) is .Err(_)
+            assert store.put("new.txt", bytes_of("evil"), PutOptions {}) is .Err(_)
+            assert store.get("secret.txt") is .Err(_)
+            assert store.head("secret.txt") is .Err(_)
+            assert store.delete("secret.txt") is .Err(_)
+            assert store.list_objects("", "") is .Err(_)
+            assert !store.exists("secret.txt")
+            assert store.path_for("secret.txt") is .Err(_)
+        }
+        // Nothing outside the root was read, written, or deleted.
+        assert body_is(outside, "secret.txt", "secret")
+        assert outside.get("new.txt") is .Err(_)
+        match outside.list_objects("", "") {
+            .Ok(listing) => assert listing.objects.len() == 1,
+            .Err(_) => assert false,
+        }
+        // Extra escaping key shapes on a plain store.
+        let plain = local_store("data")
+        for bad_key in ["./x", "a/./x", "a/b/", "/abs", "..\\x", "a\tb", "..", "."] {
+            assert plain.put(bad_key, bytes_of("x"), PutOptions {}) is .Err(_)
+            assert plain.get(bad_key) is .Err(_)
+            assert plain.delete(bad_key) is .Err(_)
+        }
+        // Legitimate prefixes, including one trailing slash.
+        let nested = LocalStore { root: "data2", prefix: "tenant-7/sub" }
+        let _ = nested.put("a.txt", bytes_of("hello"), PutOptions {})
+        assert body_is(nested, "a.txt", "hello")
+        let slashed = LocalStore { root: "data3", prefix: "tenant-7/" }
+        let _ = slashed.put("a.txt", bytes_of("hello"), PutOptions {})
+        assert slashed.exists("a.txt")
+        match slashed.list_objects("", "") {
+            .Ok(listing) => assert listing.objects.len() == 1,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "local driver rejects symlink escape" {
+    provide { std.sys.MemFs } {
+        let outside = local_store("outside")
+        let _ = outside.put("secret.txt", bytes_of("secret"), PutOptions {})
+        let store = local_store("data")
+        let _ = store.put("keep.txt", bytes_of("keep"), PutOptions {})
+
+        // Directory symlink pointing outside the root.
+        assert make_link("../outside", "data/link")
+        assert store.get("link/secret.txt") is .Err(_)
+        assert store.head("link/secret.txt") is .Err(_)
+        assert store.put("link/secret.txt", bytes_of("evil"), PutOptions {}) is .Err(_)
+        assert store.put("link/new.txt", bytes_of("evil"), PutOptions {}) is .Err(_)
+        assert store.delete("link/secret.txt") is .Err(_)
+        assert !store.exists("link/secret.txt")
+
+        // The same link reached through the store prefix.
+        let via_prefix = LocalStore { root: "data", prefix: "link" }
+        assert via_prefix.get("secret.txt") is .Err(_)
+        assert via_prefix.put("new.txt", bytes_of("evil"), PutOptions {}) is .Err(_)
+        assert via_prefix.delete("secret.txt") is .Err(_)
+        assert via_prefix.list_objects("", "") is .Err(_)
+        assert !via_prefix.exists("secret.txt")
+
+        // Direct file symlink, dangling symlink, and a link that
+        // points back inside: all rejected, links left in place.
+        assert make_link("../outside/secret.txt", "data/direct.txt")
+        assert make_link("nowhere.txt", "data/dangling.txt")
+        assert make_link("keep.txt", "data/alias.txt")
+        for linked in ["direct.txt", "dangling.txt", "alias.txt"] {
+            assert store.get(linked) is .Err(_)
+            assert store.head(linked) is .Err(_)
+            assert store.put(linked, bytes_of("evil"), PutOptions {}) is .Err(_)
+            assert store.delete(linked) is .Err(_)
+            assert !store.exists(linked)
+        }
+        match try std.sys.Fs.exists("data/direct.txt") {
+            .Ok(v) => assert v,
+            .Err(_) => assert false,
+        }
+
+        // Listing reports only the real object: no linked files, no
+        // contents of the linked directory.
+        match store.list_objects("", "") {
+            .Ok(listing) => {
+                assert listing.objects.len() == 1
+                assert listing.objects[0].key == "keep.txt"
+            }
+            .Err(_) => assert false,
+        }
+        match store.list_objects("link/", "") {
+            .Ok(listing) => assert listing.objects.len() == 0,
+            .Err(_) => assert false,
+        }
+
+        // The sentinel outside was never touched; normal access
+        // inside still works.
+        assert body_is(outside, "secret.txt", "secret")
+        assert outside.get("new.txt") is .Err(_)
+        assert body_is(store, "keep.txt", "keep")
+
+        // The root itself is operator-chosen and may be a symlink;
+        // only components below it are held to the no-link rule.
+        let real = local_store("real")
+        let _ = real.put("a.txt", bytes_of("a"), PutOptions {})
+        assert make_link("real", "aliasroot")
+        let alias = local_store("aliasroot")
+        assert body_is(alias, "a.txt", "a")
+    }
+}
+
+// Same escape on the real filesystem (SystemFs + O_NOFOLLOW), not
+// just MemFs. Linux only: symlink creation is not portable to
+// Windows/WASM test hosts, where the MemFs test above covers logic.
+@target(os: "linux")
+test "local driver rejects symlink escape on host filesystem" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodstack-storage-")?
+        let base = tmp.path()
+        let outside = local_store("${base}/outside")
+        let store = local_store("${base}/data")
+        let _ = outside.put("secret.txt", bytes_of("secret"), PutOptions {})
+        let _ = store.put("keep.txt", bytes_of("keep"), PutOptions {})
+        assert make_link("${base}/outside", "${base}/data/link")
+        assert make_link("${base}/outside/secret.txt", "${base}/data/direct.txt")
+        assert store.get("link/secret.txt") is .Err(_)
+        assert store.put("link/new.txt", bytes_of("evil"), PutOptions {}) is .Err(_)
+        assert store.delete("link/secret.txt") is .Err(_)
+        assert store.get("direct.txt") is .Err(_)
+        assert store.put("direct.txt", bytes_of("evil"), PutOptions {}) is .Err(_)
+        assert store.delete("direct.txt") is .Err(_)
+        assert !store.exists("direct.txt")
+        match store.list_objects("", "") {
+            .Ok(listing) => {
+                assert listing.objects.len() == 1
+                assert listing.objects[0].key == "keep.txt"
+            }
+            .Err(_) => assert false,
+        }
+        assert body_is(outside, "secret.txt", "secret")
+        assert outside.get("new.txt") is .Err(_)
+        assert body_is(store, "keep.txt", "keep")
+        tmp.close()?
+    }
+}

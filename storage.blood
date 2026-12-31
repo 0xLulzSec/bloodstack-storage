@@ -320,24 +320,113 @@ pub fn sigv4_signature(
 
 // ---------- key / config validation ----------
 
+fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Segment rules shared by keys and prefixes. A "." or ".." segment is
+// rejected even though S3 treats keys as opaque: browsers, proxies,
+// and some S3-compatible clients normalize dot segments (and treat
+// backslash as a separator), which can move a request — above all a
+// presigned URL opened in a browser — outside the tenant prefix it
+// was signed for. Empty segments ("a//b") are rejected for the same
+// normalization reason; a single trailing slash is allowed only
+// where allow_trailing_slash says so (S3 folder-marker keys and list
+// prefixes), never for a local path.
+fn validate_segments(
+    value: str,
+    what: str,
+    allow_trailing_slash: bool,
+) -> Result<str, str> {
+    if has_control_chars(value) {
+        return .Err("${what} contains control characters")
+    }
+    if value.contains("\\") {
+        return .Err("${what} must not contain backslashes")
+    }
+    if value.starts_with("/") {
+        return .Err("${what} must not start with /")
+    }
+    let segments = value.split("/")
+    let i: u64 = 0
+    loop {
+        if i >= segments.len() { break }
+        let segment = segments[i].clone()
+        if segment == "." || segment == ".." {
+            return .Err("${what} must not contain . or .. segments")
+        }
+        if segment.is_empty() &&
+           !(allow_trailing_slash && i + 1 == segments.len() && segments.len() > 1) {
+            return .Err("${what} must not contain empty segments")
+        }
+        i = i + 1
+    }
+    .Ok(value.clone())
+}
+
 pub fn validate_key(key: str) -> Result<str, str> {
     if key.is_empty() { return .Err("key is empty") }
     if key.len() > 1024 { return .Err("key exceeds 1024 bytes") }
-    if has_bad_header_chars(key) || key.contains("\u{0}") {
-        return .Err("key contains control characters")
-    }
-    if key.starts_with("/") { return .Err("key must not start with /") }
-    .Ok(key.clone())
+    validate_segments(key, "key", true)
 }
 
-fn full_key(config: Config, key: str) -> str {
-    if config.prefix.is_empty() {
-        key.clone()
-    } else if config.prefix.ends_with("/") {
-        "${config.prefix}${key}"
+// A configured prefix (S3 Config.prefix, LocalStore.prefix) is a
+// tenant boundary, so it is validated as strictly as a key and
+// normalized by dropping one trailing slash. Returns "" for no
+// prefix. Anything that could step outside the boundary — "..",
+// ".", empty segments, a leading slash, backslashes, controls —
+// is an error, never silently folded.
+fn validate_prefix(prefix: str) -> Result<str, str> {
+    if prefix.is_empty() { return .Ok("") }
+    if prefix.len() > 1024 { return .Err("prefix exceeds 1024 bytes") }
+    let normalized = if prefix.ends_with("/") {
+        prefix[0..prefix.len() - 1].clone()
     } else {
-        "${config.prefix}/${key}"
+        prefix.clone()
     }
+    if normalized.is_empty() { return .Err("prefix must not start with /") }
+    validate_segments(normalized, "prefix", false)
+}
+
+// A caller-supplied list prefix is a filter, not a path: it may end
+// in a slash or mid-segment ("cat"), but dot/empty segments and
+// backslashes are still rejected so it cannot be normalized into a
+// different tenant's range by an intermediary.
+fn validate_list_prefix(prefix: str) -> Result<str, str> {
+    if prefix.is_empty() { return .Ok("") }
+    if prefix.len() > 1024 { return .Err("prefix exceeds 1024 bytes") }
+    validate_segments(prefix, "prefix", true)
+}
+
+// Prefix + key, with the prefix validated and the 1024-byte S3 key
+// limit applied to the joined key, not just the caller's part.
+fn full_key(config: Config, key: str) -> Result<str, str> {
+    let prefix = match validate_prefix(config.prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let joined = if prefix.is_empty() {
+        key.clone()
+    } else {
+        "${prefix}/${key}"
+    }
+    if joined.len() > 1024 { return .Err("key exceeds 1024 bytes") }
+    .Ok(joined)
+}
+
+fn validated_full_key(config: Config, key: str) -> Result<str, str> {
+    let checked = match validate_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    full_key(config, checked)
 }
 
 fn validate_config(config: Config) -> Result<str, str> {
@@ -487,7 +576,7 @@ pub fn build_put(
     options: PutOptions,
     now_epoch: u64,
 ) -> Result<Request, str> {
-    let checked = match validate_key(key) {
+    let full = match validated_full_key(config, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
@@ -508,15 +597,15 @@ pub fn build_put(
         }
         headers.push(("x-amz-meta-${name}", meta.1.clone()))
     }
-    build_signed(config, "PUT", full_key(config, checked), [], headers, body, now_epoch)
+    build_signed(config, "PUT", full, [], headers, body, now_epoch)
 }
 
 pub fn build_get(config: Config, key: str, now_epoch: u64) -> Result<Request, str> {
-    let checked = match validate_key(key) {
+    let full = match validated_full_key(config, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    build_signed(config, "GET", full_key(config, checked), [], [], [], now_epoch)
+    build_signed(config, "GET", full, [], [], [], now_epoch)
 }
 
 // Ranged GET; start/end are inclusive byte offsets, end < 0 means open.
@@ -527,31 +616,31 @@ pub fn build_get_range(
     end: i64,
     now_epoch: u64,
 ) -> Result<Request, str> {
-    let checked = match validate_key(key) {
+    let full = match validated_full_key(config, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
     let range = if end < 0 { "bytes=${start}-" } else { "bytes=${start}-${end}" }
     build_signed(
-        config, "GET", full_key(config, checked), [],
+        config, "GET", full, [],
         [("range", range)], [], now_epoch,
     )
 }
 
 pub fn build_head(config: Config, key: str, now_epoch: u64) -> Result<Request, str> {
-    let checked = match validate_key(key) {
+    let full = match validated_full_key(config, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    build_signed(config, "HEAD", full_key(config, checked), [], [], [], now_epoch)
+    build_signed(config, "HEAD", full, [], [], [], now_epoch)
 }
 
 pub fn build_delete(config: Config, key: str, now_epoch: u64) -> Result<Request, str> {
-    let checked = match validate_key(key) {
+    let full = match validated_full_key(config, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    build_signed(config, "DELETE", full_key(config, checked), [], [], [], now_epoch)
+    build_signed(config, "DELETE", full, [], [], [], now_epoch)
 }
 
 // ListObjects V2. Empty prefix/delimiter/token fields are omitted;
@@ -566,7 +655,22 @@ pub fn build_list(
 ) -> Result<Request, str> {
     let pairs = Vec.new<(str, str)>()
     pairs.push(("list-type", "2"))
-    let effective = full_key(config, prefix)
+    let list_prefix = match validate_list_prefix(prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let config_prefix = match validate_prefix(config.prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let effective = if config_prefix.is_empty() {
+        list_prefix
+    } else if list_prefix.is_empty() {
+        "${config_prefix}/"
+    } else {
+        "${config_prefix}/${list_prefix}"
+    }
+    if effective.len() > 1024 { return .Err("prefix exceeds 1024 bytes") }
     if !effective.is_empty() { pairs.push(("prefix", effective)) }
     if !delimiter.is_empty() { pairs.push(("delimiter", delimiter.clone())) }
     if !continuation_token.is_empty() {
@@ -591,7 +695,7 @@ pub fn presign(
         .Ok(_) => {}
         .Err(m) => return .Err(m),
     }
-    let checked = match validate_key(key) {
+    let full = match validated_full_key(config, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
@@ -603,7 +707,7 @@ pub fn presign(
        upper_method != "HEAD" && upper_method != "DELETE" {
         return .Err("presign method must be GET, PUT, HEAD, or DELETE")
     }
-    let (scheme, host, path) = match host_and_path(config, full_key(config, checked)) {
+    let (scheme, host, path) = match host_and_path(config, full) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
@@ -756,8 +860,23 @@ pub fn guess_content_type(key: str) -> str {
 // ---------- local filesystem driver ----------
 
 // Same put/get/head/delete/list shape as the S3 builders, backed by a
-// root directory. Keys map to paths under root; "." and ".." segments
-// and backslashes are rejected so a key can never escape the root.
+// root directory. Keys and the store prefix map to paths under root;
+// "." / ".." / empty segments, leading slashes, backslashes, and
+// control characters are rejected in both, so neither a key nor a
+// tenant-derived prefix can step outside the root lexically.
+//
+// Symlinks are rejected, not followed: every existing component of
+// prefix + key below the root is lstat-checked before an operation,
+// a symlink anywhere in that path (intermediate directory, final
+// file, or dangling) fails the operation, and listing never recurses
+// into or reports a symlink. The root itself is operator-chosen and
+// may be a symlink; everything below it may not. `get` additionally
+// opens with O_NOFOLLOW semantics, so the final component cannot be
+// swapped for a link between the check and the read. The remaining
+// race is an attacker who can rename an intermediate directory
+// inside the root between check and use; the Fs capability exposes
+// no descriptor-relative (openat) mutation, so keep the root
+// writable only by the service account.
 pub struct LocalStore {
     pub root: str = "",
     pub prefix: str = "",
@@ -772,36 +891,101 @@ fn validate_local_key(key: str) -> Result<str, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    if checked.contains("\\") { return .Err("key must not contain backslashes") }
-    for segment in checked.split("/") {
-        if segment == "." || segment == ".." {
-            return .Err("key must not contain . or .. segments")
-        }
-        if segment.is_empty() { return .Err("key must not contain empty segments") }
+    // validate_key allows one trailing slash (S3 folder marker); a
+    // local key must name a file, so reject it here.
+    if checked.ends_with("/") {
+        return .Err("key must not contain empty segments")
     }
     .Ok(checked)
 }
 
-pub fn LocalStore.path_for(store: LocalStore, key: str) -> Result<str, str> {
+fn clean_root(store: LocalStore) -> Result<str, str> {
+    let root = store.root.clone()
+    if root.is_empty() { return .Err("local root is empty") }
+    if has_control_chars(root) {
+        return .Err("local root contains control characters")
+    }
+    let clean = root.clone()
+    loop {
+        if clean.len() <= 1 || !clean.ends_with("/") { break }
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    .Ok(clean)
+}
+
+fn join_path(base: str, rel: str) -> str {
+    if rel.is_empty() { base.clone() }
+    else if base == "/" { "/${rel}" }
+    else { "${base}/${rel}" }
+}
+
+// Validated prefix + key, relative to the root.
+fn effective_rel(store: LocalStore, key: str) -> Result<str, str> {
     let checked = match validate_local_key(key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let root = store.root.clone()
-    if root.is_empty() { return .Err("local root is empty") }
-    let clean_root = if root.ends_with("/") && root.len() > 1 {
-        root[0..root.len() - 1].clone()
-    } else {
-        root
+    let prefix = match validate_prefix(store.prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
     }
-    let effective = if store.prefix.is_empty() {
-        checked
-    } else if store.prefix.ends_with("/") {
-        "${store.prefix}${checked}"
-    } else {
-        "${store.prefix}/${checked}"
+    if prefix.is_empty() { .Ok(checked) } else { .Ok("${prefix}/${checked}") }
+}
+
+// Lexical path only: validates root, prefix, and key, but does not
+// touch the filesystem, so it cannot see symlinks. The operations
+// below use checked_path, which adds the symlink guard.
+pub fn LocalStore.path_for(store: LocalStore, key: str) -> Result<str, str> {
+    let root = match clean_root(store) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
     }
-    .Ok("${clean_root}/${effective}")
+    let rel = match effective_rel(store, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    .Ok(join_path(root, rel))
+}
+
+// Root + rel with every existing component below the root verified
+// not to be a symlink (Fs.stat is lstat: it reports the link
+// itself). A missing component stops the walk — nothing below it
+// can exist yet — and the operation itself surfaces any other
+// filesystem error.
+fn checked_rel_path(
+    store: LocalStore,
+    rel: str,
+    what: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let root = match clean_root(store) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !rel.is_empty() {
+        let cur = root.clone()
+        for segment in rel.split("/") {
+            cur = join_path(cur, segment)
+            match try std.sys.Fs.stat(cur) {
+                .Ok(st) => {
+                    if st.kind == .Symlink {
+                        return .Err("symlink in local storage path: ${what}")
+                    }
+                }
+                .Err(_) => break,
+            }
+        }
+    }
+    .Ok(join_path(root, rel))
+}
+
+fn checked_path(store: LocalStore, key: str) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    let rel = match effective_rel(store, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    checked_rel_path(store, rel, key)
 }
 
 pub fn LocalStore.put(
@@ -810,7 +994,7 @@ pub fn LocalStore.put(
     body: Vec<u8>,
     options: PutOptions,
 ) -> Result<ObjectInfo, str> needs { std.sys.Fs } {
-    let path = match store.path_for(key) {
+    let path = match checked_path(store, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
@@ -823,6 +1007,12 @@ pub fn LocalStore.put(
             }
         }
         .Err(_) => {}
+    }
+    // make_dir_all treats an existing symlink step as fine, so
+    // re-verify the whole path now that the parents exist.
+    match checked_path(store, key) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
     }
     match try std.sys.Fs.write(path, body) {
         .Ok(_) => {}
@@ -845,14 +1035,42 @@ pub fn LocalStore.put(
 pub fn LocalStore.get(store: LocalStore, key: str) -> Result<Vec<u8>, str>
     needs { std.sys.Fs }
 {
-    let path = match store.path_for(key) {
+    let path = match checked_path(store, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    match try std.sys.Fs.read(path) {
-        .Ok(bytes) => .Ok(bytes),
-        .Err(_) => .Err("NoSuchKey: ${key}"),
+    // O_NOFOLLOW on the final component: a link swapped in after
+    // checked_path is refused by the kernel, not followed.
+    let fd = match try std.sys.Fs.open(path, .ReadNonBlockNoFollow) {
+        .Ok(v) => v,
+        .Err(_) => {
+            match checked_path(store, key) {
+                .Ok(_) => return .Err("NoSuchKey: ${key}"),
+                .Err(m) => return .Err(m),
+            }
+        }
     }
+    let kind_ok = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+    if !kind_ok {
+        let _ = try std.sys.Fs.close(fd)
+        return .Err("NoSuchKey: ${key}")
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = match try std.sys.Fs.read_some(fd, mut buf) {
+            .Ok(v) => v,
+            .Err(_) => {
+                let _ = try std.sys.Fs.close(fd)
+                return .Err("cannot read ${key}")
+            }
+        }
+        if n == 0 { break }
+    }
+    let _ = try std.sys.Fs.close(fd)
+    .Ok(std.bytes.Bytes.into_vec(buf))
 }
 
 pub fn LocalStore.head(store: LocalStore, key: str) -> Result<ObjectInfo, str>
@@ -871,7 +1089,7 @@ pub fn LocalStore.head(store: LocalStore, key: str) -> Result<ObjectInfo, str>
 }
 
 pub fn LocalStore.exists(store: LocalStore, key: str) -> bool needs { std.sys.Fs } {
-    let path = match store.path_for(key) {
+    let path = match checked_path(store, key) {
         .Ok(v) => v,
         .Err(_) => return false,
     }
@@ -882,14 +1100,19 @@ pub fn LocalStore.exists(store: LocalStore, key: str) -> bool needs { std.sys.Fs
 }
 
 // Idempotent like S3 delete: returns whether an object was there.
+// A symlink target is an error and the link is left in place, so
+// delete can never be aimed through a link at a file outside.
 pub fn LocalStore.delete(store: LocalStore, key: str) -> Result<bool, str>
     needs { std.sys.Fs }
 {
-    let path = match store.path_for(key) {
+    let path = match checked_path(store, key) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let there = store.exists(key)
+    let there = match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
     if !there { return .Ok(false) }
     match try std.sys.Fs.remove(path) {
         .Ok(_) => .Ok(true),
@@ -901,32 +1124,55 @@ priv fn LocalStore.walk(
     store: LocalStore,
     dir: str,
     rel: str,
+    depth: u64,
     mut out: Vec<ObjectInfo>,
 ) needs { std.sys.Fs } {
+    // Keys are at most 1024 bytes, so a deeper tree cannot hold a
+    // key this driver would accept; the cap also bounds recursion
+    // if a directory is swapped mid-walk. Symlinks are never
+    // recursed into or reported, so link cycles cannot form.
+    if depth > 512 { return }
     let entries = match try std.sys.Fs.list(dir) {
         .Ok(v) => v,
         .Err(_) => return,
     }
     for entry in entries {
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." ||
+           entry.name.contains("/") || entry.name.contains("\\") ||
+           has_control_chars(entry.name) {
+            continue
+        }
         let child_rel = if rel.is_empty() {
             entry.name.clone()
         } else {
             "${rel}/${entry.name}"
         }
-        let child_path = "${dir}/${entry.name}"
+        let child_path = join_path(dir, entry.name)
         if entry.kind == .Dir {
-            store.walk(child_path, child_rel, mut out)
-        } else if entry.kind == .File {
-            let size = match try std.sys.Fs.stat(child_path) {
-                .Ok(st) => st.len,
-                .Err(_) => 0,
+            // Re-lstat before recursing: a directory swapped for a
+            // symlink after listing must not be followed.
+            let still_dir = match try std.sys.Fs.stat(child_path) {
+                .Ok(st) => st.kind == .Dir,
+                .Err(_) => false,
             }
-            out.push(ObjectInfo {
-                key: child_rel.clone(),
-                size,
-                content_type: guess_content_type(child_rel),
-            })
+            if still_dir {
+                store.walk(child_path, child_rel, depth + 1, mut out)
+            }
+        } else if entry.kind == .File {
+            match try std.sys.Fs.stat(child_path) {
+                .Ok(st) => {
+                    if st.kind == .File {
+                        out.push(ObjectInfo {
+                            key: child_rel.clone(),
+                            size: st.len,
+                            content_type: guess_content_type(child_rel),
+                        })
+                    }
+                }
+                .Err(_) => {}
+            }
         }
+        // .Symlink and .Other entries are skipped entirely.
     }
 }
 
@@ -937,20 +1183,20 @@ pub fn LocalStore.list_objects(
     prefix: str,
     delimiter: str,
 ) -> Result<ListResult, str> needs { std.sys.Fs } {
-    let root = store.root.clone()
-    if root.is_empty() { return .Err("local root is empty") }
-    let clean_root = if root.ends_with("/") && root.len() > 1 {
-        root[0..root.len() - 1].clone()
-    } else {
-        root
+    match validate_list_prefix(prefix) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
     }
-    let base = if store.prefix.is_empty() {
-        clean_root.clone()
-    } else {
-        "${clean_root}/${store.prefix}"
+    let store_prefix = match validate_prefix(store.prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let base = match checked_rel_path(store, store_prefix, store.prefix) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
     }
     let all = Vec.new<ObjectInfo>()
-    store.walk(base, "", mut all)
+    store.walk(base, "", 0, mut all)
     // Insertion sort by key (listings are small; walk order is
     // already per-directory sorted).
     let i: u64 = 1
