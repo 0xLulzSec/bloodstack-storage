@@ -144,7 +144,9 @@ documents included) — is downgraded to
 `application/octet-stream` with an attachment disposition unless
 `PutOptions.allow_active_content` is set, so user uploads cannot
 become stored XSS on the serving origin. An explicit safe
-content type is always preserved; an unspecified one is guessed
+content type is preserved unless the key itself carries an
+active extension (literal or foldable spelling); an unspecified
+one is guessed
 safely. `presign_get_download` applies the same forcing on the
 read side.
 
@@ -154,8 +156,9 @@ its lifetime is capped at one hour; a presigned DELETE is a
 destructive bearer capability and gets the same cap. For user uploads use
 `presign_put_limited` (signed content-length/content-type, up to
 24 hours) or `presign_post_upload` (signed policy with a
-content-length range); both refuse active types and sizes above
-`max_object_bytes`. Even bounded URLs can be replayed within
+content-length range); every presigned PUT flow refuses an
+active-content extension on the key, and the bounded flows also
+refuse active types and sizes above `max_object_bytes`. Even bounded URLs can be replayed within
 their window and there is no per-URL revocation: use a
 server-generated one-time key, short expiry, narrowly scoped
 temporary credentials, and verify size/type/checksum before
@@ -229,7 +232,10 @@ name), and Unicode lookalikes that fold to dots or separators.
 A literal percent key stays legal (`100%25`, `a%20b`), as do
 ordinary plus/ampersand names (`my+file-name.txt`,
 `fish&chips.txt`), and a
-list-prefix filter may still end in a dot (`file.`).
+list-prefix filter may still end in a dot or space in its final
+segment, literal or encoded (`file.`, `file%2e`); a non-final
+trailing-dot segment (`a./b`, `a%2e/b`) is refused in both
+spellings, as is an all-dots segment (`...`, `..%2e`).
 
 ```blood
 let store = bloodstack_storage.local_store("data")
@@ -308,7 +314,7 @@ never reports as an active type.
 
 ```bash
 blood check
-blood test    # 52 tests, including published SigV4 vectors
+blood test    # 57 tests, including published SigV4 vectors
 cd examples && blood run     # example: signed requests, presigned URL, local driver
 ```
 

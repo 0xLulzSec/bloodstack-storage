@@ -214,6 +214,31 @@ fn has_control_chars(s: str) -> bool {
     false
 }
 
+// C1 controls (U+0080..U+009F, UTF-8 C2 80..C2 9F: NEL and CSI
+// among them), bidi overrides/isolates, and the Unicode line/
+// paragraph separators: no legitimate key needs them, and each
+// is log/terminal/display injection when the key is shown or
+// written to a log. Zero-width joiners are deliberately not
+// here — emoji sequences use them — and are refused only where
+// they pad a dot segment or a reserved name.
+fn has_bidi_or_c1_chars(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 1 >= s.len() { break }
+        if s.byte(i) == 194 && s.byte(i + 1) >= 128 &&
+           s.byte(i + 1) <= 159 {
+            return true
+        }
+        i = i + 1
+    }
+    s.contains("\u{202a}") || s.contains("\u{202b}") ||
+        s.contains("\u{202c}") || s.contains("\u{202d}") ||
+        s.contains("\u{202e}") || s.contains("\u{2066}") ||
+        s.contains("\u{2067}") || s.contains("\u{2068}") ||
+        s.contains("\u{2069}") || s.contains("\u{2028}") ||
+        s.contains("\u{2029}") || s.contains("\u{61c}")
+}
+
 // Printable ASCII (space allowed only where allow_space): header
 // values, credentials, and metadata cross transports that reject
 // or mangle non-ASCII bytes, and bidi/zero-width codepoints in a
@@ -272,28 +297,54 @@ fn percent_decode_once(data: Vec<u8>) -> Vec<u8> {
 // "%252e%252e", "a%5cb". A bare "%" or an escape for an ordinary
 // byte ("100%25", "a%20b") is a legitimate literal key and
 // stays legal.
-// Overlong UTF-8 in a percent-decoded segment ("%c0%ae" for
-// ".", "%e0%80%af" for "/"): obsolete decoders fold these to
-// the ASCII byte, so the escape is a traversal shape even
-// though no literal dot or slash ever appears.
-fn bytes_have_overlong_utf8(data: Vec<u8>) -> bool {
+// Percent-decoded bytes inspected as UTF-8: an invalid,
+// truncated, overlong (including the obsolete 5/6-byte forms
+// "%f8%88%80%80%af" and "%fc%84%80%80%80%af" for "/"),
+// surrogate (CESU-8), or out-of-range sequence is a traversal
+// shape in disguise — an obsolete or lax decoder folds it to
+// the ASCII byte it names, and no literal dot or slash ever
+// appears. A well-formed sequence naming a non-ASCII
+// traversal unit (fullwidth solidus "%ef%bc%8f", fullwidth
+// dots, Unicode-space or zero-width padding, a C1 control)
+// is refused on the same terms as its literal, entity, and
+// UTF-7 forms; an ordinary decoded letter ("%c3%a9" for
+// "\u{e9}") stays legal, as do decoded ASCII bytes, which
+// the segment rules below judge in context ("a%20b" and
+// "100%25" are legitimate literal keys).
+fn bytes_have_invalid_or_foldable_utf8(data: Vec<u8>) -> bool {
     let i: u64 = 0
     loop {
-        if i + 1 >= data.len() { break }
-        let b = data[i]
-        let next = data[i + 1]
-        if (b == 192 || b == 193) && next >= 128 && next <= 191 {
+        if i >= data.len() { break }
+        let b = data[i].to_u64()
+        if b < 128 {
+            i = i + 1
+            continue
+        }
+        let width: u64 = if b >= 194 && b <= 223 { 2 }
+            else if b >= 224 && b <= 239 { 3 }
+            else if b >= 240 && b <= 244 { 4 }
+            else { return true }
+        if i + width > data.len() { return true }
+        let code: u64 = if width == 2 { b % 32 }
+            else if width == 3 { b % 16 }
+            else { b % 8 }
+        let j: u64 = 1
+        loop {
+            if j >= width { break }
+            let cont = data[i + j].to_u64()
+            if cont < 128 || cont > 191 { return true }
+            code = code * 64 + cont % 64
+            j = j + 1
+        }
+        let min_code: u64 = if width == 2 { 128 }
+            else if width == 3 { 2048 }
+            else { 65536 }
+        if code < min_code || code > 1114111 ||
+           (code >= 55296 && code <= 57343) {
             return true
         }
-        if i + 2 < data.len() {
-            let third = data[i + 2]
-            if third >= 128 && third <= 191 &&
-               ((b == 224 && next >= 128 && next <= 159) ||
-                (b == 240 && next >= 128 && next <= 143)) {
-                return true
-            }
-        }
-        i = i + 1
+        if code_unit_is_traversal(code) { return true }
+        i = i + width
     }
     false
 }
@@ -308,6 +359,7 @@ fn code_unit_is_traversal(value: u64) -> bool {
         value == 43 || value == 38 ||
         value < 32 || value == 127 ||
         value == 65295 || value == 65308 || value == 65128 ||
+        value == 65340 ||
         value == 65119 || value == 8725 || value == 10744 ||
         value == 10741 || value == 8260 || value == 10742 ||
         value == 10743 || value == 10745 || value == 65307 ||
@@ -324,7 +376,23 @@ fn code_unit_is_traversal(value: u64) -> bool {
         value == 160 || value == 5760 ||
         (value >= 8192 && value <= 8202) ||
         value == 8232 || value == 8233 || value == 8239 ||
-        value == 8287 || value == 12288 || value == 65279
+        value == 8287 || value == 12288 || value == 65279 ||
+        // Colon (Windows drive/ADS separator) and its
+        // fullwidth/small forms, C1 controls, and the
+        // ignorable/display-control set a dot segment or a
+        // reserved name can hide behind: soft hyphen,
+        // zero-width and bidi marks, word joiner and
+        // invisible operators, bidi isolates, variation
+        // selectors, combining grapheme joiner, Mongolian
+        // vowel separator, Arabic letter mark.
+        value == 58 || value == 65306 || value == 65109 ||
+        (value >= 128 && value <= 159) || value == 173 ||
+        (value >= 8203 && value <= 8207) ||
+        (value >= 8234 && value <= 8238) ||
+        (value >= 8288 && value <= 8292) ||
+        (value >= 8294 && value <= 8297) ||
+        (value >= 65024 && value <= 65039) ||
+        value == 847 || value == 6158 || value == 1564
 }
 
 // Legacy %uXXXX escapes (old IIS) naming a traversal code
@@ -437,7 +505,7 @@ fn bytes_have_entity_traversal(data: Vec<u8>) -> bool {
         "&AMP;", "&amp#", "&AMP#",
         "&nbsp;", "&nbsp/", "&ensp;", "&emsp;", "&thinsp;",
         "&hairsp;", "&ZeroWidthSpace;", "&zwnj;", "&zwj;",
-        "&shy;",
+        "&shy;", "&colon;", "&NoBreak;", "&lrm;", "&rlm;",
     ] {
         let needle = bytes_of(named)
         let at: u64 = 0
@@ -563,16 +631,31 @@ fn bytes_have_disguised_traversal(data: Vec<u8>) -> bool {
         bytes_have_backslash_escape_traversal(data)
 }
 
-fn segment_is_encoded_traversal(segment: str) -> bool {
+fn segment_is_encoded_traversal(
+    segment: str,
+    // A list-prefix filter's final segment may end in a dot or
+    // space ("file."), so its encoded spelling ("file%2e",
+    // "file%20") is the same filter, not traversal. A decoded
+    // "." or ".." segment is refused either way.
+    allow_trailing_dot_space: bool,
+) -> bool {
     let data = bytes_of(segment)
     let pass: u64 = 0
     loop {
-        if pass >= 8 { break }
+        // Decode until stable, not a fixed depth: a segment
+        // percent-encoded nine or more times
+        // ("..%25252525252525252f") is the same traversal to
+        // a layer that keeps decoding. Every changing pass
+        // shrinks the bytes by at least two, so the segment
+        // length bounds the loop; the cap is a belt on top.
+        if pass >= 600 { break }
         if bytes_have_disguised_traversal(data) { return true }
         let decoded = percent_decode_once(data)
         if decoded.len() == data.len() { break }
         data = decoded
-        if bytes_have_overlong_utf8(data) { return true }
+        if bytes_have_invalid_or_foldable_utf8(data) {
+            return true
+        }
         // The head before a ";" path parameter is what a
         // Java-style intermediary keeps: "..%3b", ".%3bx", and
         // a decoded trailing dot/space ("..%20", "file%2e")
@@ -622,7 +705,22 @@ fn segment_is_encoded_traversal(segment: str) -> bool {
             }
             break
         }
-        if core_len < head_len { return true }
+        if core_len < head_len {
+            let core_is_dots =
+                (core_len == 1 && data[0] == 46) ||
+                (core_len == 2 && data[0] == 46 && data[1] == 46)
+            if !allow_trailing_dot_space || core_is_dots {
+                return true
+            }
+        }
+        let head_all_dots = head_len > 2
+        let di: u64 = 0
+        loop {
+            if di >= head_len { break }
+            if data[di] != 46 { head_all_dots = false; break }
+            di = di + 1
+        }
+        if head_all_dots { return true }
         if head_len == 1 && data[0] == 46 { return true }
         if head_len == 2 && data[0] == 46 && data[1] == 46 {
             return true
@@ -631,13 +729,24 @@ fn segment_is_encoded_traversal(segment: str) -> bool {
             // A decoded segment ending in a dot only counts
             // when decoding produced that ending; the literal
             // form is validate_segments' own rule.
-            if head_len < data.len() ||
-               segment.byte(segment.len() - 1) != 46 {
+            if !allow_trailing_dot_space &&
+               (head_len < data.len() ||
+                   segment.byte(segment.len() - 1) != 46) {
                 return true
             }
         }
         for b in data {
             if b == 47 || b == 92 || b < 32 || b == 127 {
+                return true
+            }
+            // A colon or semicolon decoding produced (the
+            // literal segment had none): "%3a" is the
+            // Windows ADS/drive separator and "%3b" the
+            // path-parameter separator to the next layer,
+            // while their literal forms stay ordinary key
+            // bytes.
+            if (b == 58 && !segment.contains(":")) ||
+               (b == 59 && !segment.contains(";")) {
                 return true
             }
         }
@@ -962,7 +1071,7 @@ fn validate_segments(
     // become paths) refuse trailing dots/spaces.
     allow_trailing_dot_space: bool,
 ) -> Result<str, str> {
-    if has_control_chars(value) {
+    if has_control_chars(value) || has_bidi_or_c1_chars(value) {
         return .Err("${what} contains control characters")
     }
     if value.contains("\\") {
@@ -981,7 +1090,9 @@ fn validate_segments(
     let whole = bytes_of(value)
     let whole_pass: u64 = 0
     loop {
-        if whole_pass >= 8 { break }
+        // Until stable, as in the per-segment scan: nine or
+        // more percent layers must not outrun the check.
+        if whole_pass >= 600 { break }
         if bytes_have_disguised_traversal(whole) {
             return .Err(
                 "${what} must not contain encoded . or .. segments",
@@ -990,6 +1101,11 @@ fn validate_segments(
         let decoded = percent_decode_once(whole)
         if decoded.len() == whole.len() { break }
         whole = decoded
+        if bytes_have_invalid_or_foldable_utf8(whole) {
+            return .Err(
+                "${what} must not contain encoded . or .. segments",
+            )
+        }
         whole_pass = whole_pass + 1
     }
     let segments = value.split("/")
@@ -997,7 +1113,20 @@ fn validate_segments(
     loop {
         if i >= segments.len() { break }
         let segment = segments[i].clone()
-        if segment == "." || segment == ".." {
+        // The trailing dot/space allowance is for a list filter
+        // ending mid-segment ("file."); a non-final segment
+        // ending in a dot or space ("a./b", literal or encoded)
+        // is stripped to a different name by Windows/SMB layers
+        // and aliases a different range, so it is refused in
+        // list prefixes exactly as in keys.
+        let trailing_allow = allow_trailing_dot_space &&
+            i + 1 == segments.len()
+        if segment == "." || segment == ".." ||
+           (segment.len() > 2 &&
+               segment.replace(".", "").is_empty()) {
+            // An all-dots segment ("...") is stripped to an
+            // empty segment by Windows/SMB layers; it is not
+            // a usable list filter either.
             return .Err("${what} must not contain . or .. segments")
         }
         // The same segment in disguise: percent-encoded (possibly
@@ -1008,9 +1137,27 @@ fn validate_segments(
         // package encodes "%" as %25, so a compliant server sees
         // a literal key; the refusal is for every layer between
         // here and the disk that decodes or folds one step more.
-        if segment_is_encoded_traversal(segment) ||
+        if segment_is_encoded_traversal(segment, trailing_allow) ||
            segment_has_foldable_separator(segment) ||
            segment_is_foldable_dots(segment) {
+            return .Err(
+                "${what} must not contain encoded . or .. segments",
+            )
+        }
+        // A dot segment padded or split by ignorable
+        // characters (".."+ZWSP, "."+ZWSP+".", ".."+VS16,
+        // ".."+soft-hyphen) folds to "." or ".." at a layer
+        // that strips them. Ignorables elsewhere stay legal
+        // (emoji ZWJ sequences are ordinary key bytes).
+        let defanged = segment
+            .replace("\u{200b}", "").replace("\u{200c}", "")
+            .replace("\u{200d}", "").replace("\u{feff}", "")
+            .replace("\u{ad}", "").replace("\u{2060}", "")
+            .replace("\u{34f}", "").replace("\u{180e}", "")
+            .replace("\u{fe0e}", "").replace("\u{fe0f}", "")
+        if defanged != segment &&
+           (defanged == "." || defanged == ".." ||
+               (!trailing_allow && defanged.ends_with("."))) {
             return .Err(
                 "${what} must not contain encoded . or .. segments",
             )
@@ -1020,7 +1167,7 @@ fn validate_segments(
         // Windows/SMB layers, aliasing another key; a dot
         // segment padded with Unicode spaces or followed by a
         // fullwidth semicolon folds the same way.
-        if !allow_trailing_dot_space &&
+        if !trailing_allow &&
            (segment.ends_with(".") || segment.ends_with(" ")) {
             return .Err("${what} must not contain . or .. segments")
         }
@@ -1042,7 +1189,8 @@ fn validate_segments(
             if !stripped { break }
         }
         if core != segment &&
-           (core == "." || core == ".." || core.ends_with(".")) {
+           (core == "." || core == ".." ||
+               (!trailing_allow && core.ends_with("."))) {
             return .Err("${what} must not contain . or .. segments")
         }
         let lead = segment.clone()
@@ -1059,7 +1207,9 @@ fn validate_segments(
                 .Ok(at) => {
                     let head = segment[0..at].clone()
                     if head == "." || head == ".." ||
-                       head.ends_with(".") || head.ends_with(" ") {
+                       (!trailing_allow &&
+                           (head.ends_with(".") ||
+                               head.ends_with(" "))) {
                         return .Err(
                             "${what} must not contain . or .. segments",
                         )
@@ -1295,6 +1445,32 @@ fn numeric_label_value(label: str) -> i64 {
 // True when every label is numeric: an inet_aton IPv4 form
 // (1-4 parts; more parts is a malformed IP, still not a name a
 // bucket can be a subdomain of).
+// A label in numeric form (all decimal digits, or 0x + hex
+// digits) at any magnitude: "example.9999999999" overflows
+// the inet_aton value range, but it is still not a hostname
+// a resolver and a TLS stack agree on, so magnitude must not
+// turn a numeric final label back into a name.
+fn label_is_numeric_form(label: str) -> bool {
+    if label.is_empty() { return false }
+    if label.len() >= 2 && label.byte(0) == 48 &&
+       (label.byte(1) == 120 || label.byte(1) == 88) {
+        let i: u64 = 2
+        loop {
+            if i >= label.len() { break }
+            if hex_value(label.byte(i)) < 0 { return false }
+            i = i + 1
+        }
+        return true
+    }
+    let i: u64 = 0
+    loop {
+        if i >= label.len() { break }
+        if !is_digit(label.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
 fn host_is_numeric_ip(bare: str) -> bool {
     let labels = bare.split(".")
     if labels.is_empty() { return false }
@@ -1532,6 +1708,38 @@ fn validate_hostname(name: str) -> Result<str, str> {
                 return .Err("endpoint host is invalid")
             }
             i = i + 1
+        }
+    }
+    // A numeric final label ("example.123", "example.0x7f")
+    // is not a hostname a resolver or TLS stack agrees on:
+    // inet_aton-style parsers read the whole name as an IP
+    // form, others as a DNS name, so a signed Host can land
+    // on a different authority than the operator wrote. An
+    // all-numeric name stays legal only as a well-formed
+    // inet_aton IPv4 form (1-4 parts, each part in range
+    // for its position), which parse_endpoint classifies
+    // as an IP literal.
+    let labels = name.split(".")
+    if label_is_numeric_form(labels[labels.len() - 1].clone()) {
+        if !host_is_numeric_ip(name) {
+            return .Err("endpoint host is invalid")
+        }
+        if labels.len() > 4 {
+            return .Err("endpoint host is invalid")
+        }
+        let idx: u64 = 0
+        loop {
+            if idx >= labels.len() { break }
+            let part = numeric_label_value(labels[idx].clone())
+            let limit: i64 = if idx + 1 < labels.len() { 255 }
+                else if labels.len() == 1 { 4294967295 }
+                else if labels.len() == 2 { 16777215 }
+                else if labels.len() == 3 { 65535 }
+                else { 255 }
+            if part < 0 || part > limit {
+                return .Err("endpoint host is invalid")
+            }
+            idx = idx + 1
         }
     }
     .Ok(name.clone())
@@ -1984,6 +2192,7 @@ fn resolve_put_options(
         }
     }
     let active = body_looks_active(body) ||
+        key_has_active_extension(key) ||
         (!declared.is_empty() && is_active_content_type(declared)) ||
         (declared.is_empty() &&
             is_active_content_type(guess_content_type(key)))
@@ -2249,6 +2458,13 @@ fn presign_internal(
     if expires_seconds == 0 || expires_seconds > 604800 {
         return .Err("expires_seconds must be between 1 and 604800")
     }
+    // The expiry instant itself must stay in the supported
+    // range, as presign_post_upload already requires: a URL
+    // minted at MAX_EPOCH must not silently outlive it.
+    match validate_epoch(now_epoch + expires_seconds) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
     if method != "GET" && method != "PUT" &&
        method != "HEAD" && method != "DELETE" {
         return .Err("presign method must be GET, PUT, HEAD, or DELETE")
@@ -2309,6 +2525,19 @@ pub fn presign(
             "unbounded presigned PUT expires_seconds must be at most ${MAX_PRESIGN_PUT_SECONDS}; use presign_put_limited or presign_post_upload",
         )
     }
+    // An unbounded presigned PUT signs no content type, so an
+    // active-content extension on the key is refused here
+    // exactly as in the bounded flows: the bearer could
+    // otherwise upload a document a serving layer guesses by
+    // extension and renders inline on the application origin.
+    // The body itself is still unverified (a ".png" key can
+    // carry HTML), so verify size/type/checksum before
+    // promoting any presigned upload.
+    if method == "PUT" && key_has_active_extension(key) {
+        return .Err(
+            "active content extensions cannot be presigned for upload",
+        )
+    }
     if method == "DELETE" && expires_seconds > MAX_PRESIGN_DELETE_SECONDS {
         return .Err(
             "presigned DELETE expires_seconds must be at most ${MAX_PRESIGN_DELETE_SECONDS}",
@@ -2337,9 +2566,21 @@ pub fn presign_get_download(
     now_epoch: u64,
     filename: str,
 ) -> Result<str, str> {
+    // The filename is what the receiving OS writes to disk:
+    // dot segments, a trailing dot/space, Windows-invalid
+    // characters (":" is the ADS/drive separator), and
+    // reserved device names ("CON", "nul.txt", "COM1") must
+    // not ride the signed disposition header.
+    let device = segment_is_windows_device_or_invalid(filename)
     if filename.is_empty() || filename.len() > 255 ||
+       filename == "." || filename == ".." ||
+       filename.ends_with(".") || filename.ends_with(" ") ||
        filename.contains("\"") || filename.contains("/") ||
-       filename.contains("\\") || has_control_chars(filename) ||
+       filename.contains("\\") || filename.contains(":") ||
+       filename.contains("<") || filename.contains(">") ||
+       filename.contains("|") || filename.contains("?") ||
+       filename.contains("*") || device ||
+       has_control_chars(filename) ||
        has_unsafe_display_chars(filename) {
         return .Err("filename is invalid")
     }
@@ -2361,6 +2602,79 @@ pub fn presign_put(
     now_epoch: u64,
 ) -> Result<str, str> {
     presign(config, "PUT", key, expires_seconds, now_epoch)
+}
+
+// An active-content extension on the key itself, in any of
+// the forms a serving layer may fold it to: literal, any
+// percent-decoding depth ("x%2ehtml"), a fullwidth/small
+// dot ("x" + U+FF0E + "html"), or a ";" parameter head
+// ("x.html;.png"). Bounded upload flows refuse these even
+// with a benign declared type, because a server or CDN that
+// guesses by extension would serve the object as a document
+// on the application origin; the caller must still verify
+// size/type/checksum before promoting any uploaded object.
+fn key_has_active_extension(key: str) -> bool {
+    let data = bytes_of(key)
+    let pass: u64 = 0
+    loop {
+        if pass >= 600 { break }
+        let buf = std.bytes.Bytes.new()
+        for b in data { buf.push_byte(b) }
+        let form = buf.to_str() ?? ""
+        if !form.is_empty() {
+            let folded = lower(form)
+                .replace("\u{ff0e}", ".").replace("\u{fe52}", ".")
+                .replace("\u{ff61}", ".").replace("\u{3002}", ".")
+                .replace("\u{2024}", ".").replace("\u{2025}", "..")
+                .replace("\u{2026}", "...")
+                // Ignorable/zero-width and Unicode-space padding
+                // a stripping layer removes ("x.html" + ZWSP,
+                // "x.ht" + ZWSP + "ml").
+                .replace("\u{200b}", "").replace("\u{200c}", "")
+                .replace("\u{200d}", "").replace("\u{feff}", "")
+                .replace("\u{ad}", "").replace("\u{2060}", "")
+                .replace("\u{34f}", "").replace("\u{180e}", "")
+                .replace("\u{fe0e}", "").replace("\u{fe0f}", "")
+                .replace("\u{a0}", "").replace("\u{1680}", "")
+                .replace("\u{2000}", "").replace("\u{2001}", "")
+                .replace("\u{2002}", "").replace("\u{2003}", "")
+                .replace("\u{2004}", "").replace("\u{2005}", "")
+                .replace("\u{2006}", "").replace("\u{2007}", "")
+                .replace("\u{2008}", "").replace("\u{2009}", "")
+                .replace("\u{200a}", "").replace("\u{202f}", "")
+                .replace("\u{205f}", "").replace("\u{3000}", "")
+                // Fullwidth spellings of the active-extension
+                // alphabet, folded by a width-normalizing layer.
+                .replace("\u{ff41}", "a").replace("\u{ff21}", "a")
+                .replace("\u{ff43}", "c").replace("\u{ff23}", "c")
+                .replace("\u{ff47}", "g").replace("\u{ff27}", "g")
+                .replace("\u{ff48}", "h").replace("\u{ff28}", "h")
+                .replace("\u{ff49}", "i").replace("\u{ff29}", "i")
+                .replace("\u{ff4a}", "j").replace("\u{ff2a}", "j")
+                .replace("\u{ff4c}", "l").replace("\u{ff2c}", "l")
+                .replace("\u{ff4d}", "m").replace("\u{ff2d}", "m")
+                .replace("\u{ff53}", "s").replace("\u{ff33}", "s")
+                .replace("\u{ff54}", "t").replace("\u{ff34}", "t")
+                .replace("\u{ff56}", "v").replace("\u{ff36}", "v")
+                .replace("\u{ff58}", "x").replace("\u{ff38}", "x")
+            let head = folded.clone()
+            let semi = try head.find(";")
+            match semi {
+                .Ok(at) => head = head[0..at].clone(),
+                .Err(_) => {}
+            }
+            if is_active_content_type(guess_content_type(head)) ||
+               head.ends_with(".xml") || head.ends_with(".xsl") ||
+               head.ends_with(".xslt") {
+                return true
+            }
+        }
+        let decoded = percent_decode_once(data)
+        if decoded.len() == data.len() { break }
+        data = decoded
+        pass = pass + 1
+    }
+    false
 }
 
 // Bounded presigned PUT: content-length and content-type are
@@ -2390,6 +2704,11 @@ pub fn presign_put_limited(
     }
     if is_active_content_type(content_type) {
         return .Err("active content types cannot be presigned for upload")
+    }
+    if key_has_active_extension(key) {
+        return .Err(
+            "active content extensions cannot be presigned for upload",
+        )
     }
     if config.max_object_bytes > 0 &&
        content_length > config.max_object_bytes {
@@ -2461,6 +2780,11 @@ pub fn presign_post_upload(
     }
     if is_active_content_type(content_type) {
         return .Err("active content types cannot be presigned for upload")
+    }
+    if key_has_active_extension(key) {
+        return .Err(
+            "active content extensions cannot be presigned for upload",
+        )
     }
     let full = match validated_full_key(config, key) {
         .Ok(v) => v,
@@ -2638,16 +2962,23 @@ fn valid_codepoint(value: u64) -> i64 {
 // the same display/log injection the entity rules refuse,
 // arriving unescaped.
 fn has_unsafe_display_chars(s: str) -> bool {
-    has_control_chars(s) ||
-        s.contains("\u{202a}") || s.contains("\u{202b}") ||
-        s.contains("\u{202c}") || s.contains("\u{202d}") ||
-        s.contains("\u{202e}") || s.contains("\u{2066}") ||
-        s.contains("\u{2067}") || s.contains("\u{2068}") ||
-        s.contains("\u{2069}") || s.contains("\u{feff}") ||
+    has_control_chars(s) || has_bidi_or_c1_chars(s) ||
+        s.contains("\u{feff}") ||
         s.contains("\u{200b}") || s.contains("\u{200c}") ||
         s.contains("\u{200d}") || s.contains("\u{200e}") ||
         s.contains("\u{200f}") || s.contains("\u{2060}") ||
-        s.contains("\u{ad}")
+        s.contains("\u{2061}") || s.contains("\u{2062}") ||
+        s.contains("\u{2063}") || s.contains("\u{2064}") ||
+        s.contains("\u{ad}") || s.contains("\u{34f}") ||
+        s.contains("\u{180e}") ||
+        s.contains("\u{fe00}") || s.contains("\u{fe01}") ||
+        s.contains("\u{fe02}") || s.contains("\u{fe03}") ||
+        s.contains("\u{fe04}") || s.contains("\u{fe05}") ||
+        s.contains("\u{fe06}") || s.contains("\u{fe07}") ||
+        s.contains("\u{fe08}") || s.contains("\u{fe09}") ||
+        s.contains("\u{fe0a}") || s.contains("\u{fe0b}") ||
+        s.contains("\u{fe0c}") || s.contains("\u{fe0d}") ||
+        s.contains("\u{fe0e}") || s.contains("\u{fe0f}")
 }
 
 // Byte-cursor substring search; -1 when absent. Unlike repeated
@@ -3212,27 +3543,150 @@ pub fn local_store(root: str) -> LocalStore {
     LocalStore { root: root.clone() }
 }
 
-// A driver-internal name under the aliases a case-insensitive
-// or width-folding filesystem layer resolves to the same
-// file: ".BLOODSTACK-QUOTA" (Windows/macOS) or a fullwidth
-// dot/hyphen or zero-width-padded spelling would otherwise
-// address the quota sentinel or a staging file directly.
-fn segment_is_reserved_name(segment: str) -> bool {
-    let folded = lower(segment)
+// A driver-internal name under the aliases a case-insensitive,
+// width-folding, ignorable-stripping, or percent-decoding
+// layer resolves to the same file: ".BLOODSTACK-QUOTA"
+// (Windows/macOS), a fullwidth dot/hyphen/letter spelling, a
+// zero-width-padded spelling, or "%2ebloodstack-quota" would
+// otherwise address the quota sentinel or a staging file
+// directly.
+fn fold_reserved_name(segment: str) -> str {
+    lower(segment)
         .replace("\u{ff0e}", ".")
         .replace("\u{fe52}", ".")
         .replace("\u{ff61}", ".")
         .replace("\u{3002}", ".")
+        .replace("\u{2024}", ".")
         .replace("\u{ff0d}", "-")
         .replace("\u{2212}", "-")
         .replace("\u{2010}", "-")
         .replace("\u{2011}", "-")
+        .replace("\u{2012}", "-")
+        .replace("\u{2013}", "-")
+        .replace("\u{2014}", "-")
+        .replace("\u{fe58}", "-")
+        .replace("\u{fe63}", "-")
         .replace("\u{200b}", "")
         .replace("\u{200c}", "")
         .replace("\u{200d}", "")
         .replace("\u{feff}", "")
-    folded.starts_with(".bloodstack-") ||
-        folded.starts_with("..bloodstack-")
+        .replace("\u{ad}", "")
+        .replace("\u{2060}", "")
+        .replace("\u{34f}", "")
+        .replace("\u{180e}", "")
+        .replace("\u{fe0e}", "")
+        .replace("\u{fe0f}", "")
+        // Fullwidth spellings of the sentinel alphabet
+        // (lowercase and uppercase), folded by a
+        // width-normalizing layer to the same name.
+        .replace("\u{ff42}", "b").replace("\u{ff22}", "b")
+        .replace("\u{ff4c}", "l").replace("\u{ff2c}", "l")
+        .replace("\u{ff4f}", "o").replace("\u{ff2f}", "o")
+        .replace("\u{ff44}", "d").replace("\u{ff24}", "d")
+        .replace("\u{ff53}", "s").replace("\u{ff33}", "s")
+        .replace("\u{ff54}", "t").replace("\u{ff34}", "t")
+        .replace("\u{ff41}", "a").replace("\u{ff21}", "a")
+        .replace("\u{ff43}", "c").replace("\u{ff23}", "c")
+        .replace("\u{ff4b}", "k").replace("\u{ff2b}", "k")
+        .replace("\u{ff51}", "q").replace("\u{ff31}", "q")
+        .replace("\u{ff55}", "u").replace("\u{ff35}", "u")
+        .replace("\u{ff4d}", "m").replace("\u{ff2d}", "m")
+        .replace("\u{ff50}", "p").replace("\u{ff30}", "p")
+}
+
+fn segment_is_reserved_name(segment: str) -> bool {
+    // Every percent-decoding depth is folded too:
+    // "%2ebloodstack-quota" and ".bloodstack%2dquota"
+    // address the sentinel at any
+    // layer that decodes once more than this driver.
+    let data = bytes_of(segment)
+    let pass: u64 = 0
+    loop {
+        if pass >= 600 { break }
+        let buf = std.bytes.Bytes.new()
+        for b in data { buf.push_byte(b) }
+        let form = buf.to_str() ?? ""
+        if !form.is_empty() {
+            let folded = fold_reserved_name(form)
+            if folded.starts_with(".bloodstack-") ||
+               folded.starts_with("..bloodstack-") {
+                return true
+            }
+        }
+        let decoded = percent_decode_once(data)
+        if decoded.len() == data.len() { break }
+        data = decoded
+        pass = pass + 1
+    }
+    false
+}
+
+// A segment a Windows/NTFS layer resolves to a device or
+// refuses/aliases outright: reserved device stems ("CON",
+// "nul.txt", "COM1", "CONIN$") name console/serial devices,
+// not files — a put to "NUL" discards the body and a get
+// from "CON" reads the console — and "<>:|?*\"" are invalid
+// in NTFS names, ":" being the alternate-data-stream
+// separator ("a:b" writes a stream of "a" that listings and
+// quota never see). The presigned-download filename check
+// already refused the plain spellings; a local key or prefix
+// segment must refuse the same class, in the disguises the
+// reserved-name check folds: percent-decoding depth,
+// fullwidth letters/digits, ignorable padding, and the
+// superscript digits Windows maps to COM1..3/LPT1..3.
+fn fold_device_name(segment: str) -> str {
+    fold_reserved_name(segment)
+        .replace("\u{ff4e}", "n").replace("\u{ff2e}", "n")
+        .replace("\u{ff52}", "r").replace("\u{ff32}", "r")
+        .replace("\u{ff58}", "x").replace("\u{ff38}", "x")
+        .replace("\u{ff49}", "i").replace("\u{ff29}", "i")
+        .replace("\u{ff04}", "$")
+        .replace("\u{ff11}", "1").replace("\u{ff12}", "2")
+        .replace("\u{ff13}", "3").replace("\u{ff14}", "4")
+        .replace("\u{ff15}", "5").replace("\u{ff16}", "6")
+        .replace("\u{ff17}", "7").replace("\u{ff18}", "8")
+        .replace("\u{ff19}", "9")
+        .replace("\u{b9}", "1").replace("\u{b2}", "2")
+        .replace("\u{b3}", "3")
+}
+
+fn segment_is_windows_device_or_invalid(segment: str) -> bool {
+    let data = bytes_of(segment)
+    let pass: u64 = 0
+    loop {
+        if pass >= 600 { break }
+        let buf = std.bytes.Bytes.new()
+        for b in data { buf.push_byte(b) }
+        let form = buf.to_str() ?? ""
+        if !form.is_empty() {
+            let folded = fold_device_name(form)
+            if folded.contains("<") || folded.contains(">") ||
+               folded.contains(":") || folded.contains("|") ||
+               folded.contains("?") || folded.contains("*") ||
+               folded.contains("\"") {
+                return true
+            }
+            let stem = folded.clone()
+            match try stem.find(".") {
+                .Ok(at) => stem = stem[0..at].clone(),
+                .Err(_) => {}
+            }
+            if stem == "con" || stem == "prn" || stem == "aux" ||
+               stem == "nul" || stem == "conin$" ||
+               stem == "conout$" ||
+               (stem.len() == 4 &&
+                   (stem.starts_with("com") ||
+                       stem.starts_with("lpt")) &&
+                   stem.byte(3) >= 49 && stem.byte(3) <= 57) {
+                return true
+            }
+        }
+        let decoded = percent_decode_once(data)
+        if decoded.len() == data.len() { break }
+        data = decoded
+        pass = pass + 1
+    }
+    false
 }
 
 fn validate_local_key(key: str) -> Result<str, str> {
@@ -3252,6 +3706,9 @@ fn validate_local_key(key: str) -> Result<str, str> {
     for segment in checked.split("/") {
         if segment_is_reserved_name(segment) {
             return .Err("key uses a reserved name")
+        }
+        if segment_is_windows_device_or_invalid(segment) {
+            return .Err("key uses a reserved device name")
         }
     }
     .Ok(checked)
@@ -3288,6 +3745,9 @@ fn validate_local_prefix(prefix: str) -> Result<str, str> {
     for segment in checked.split("/") {
         if segment_is_reserved_name(segment) {
             return .Err("prefix uses a reserved name")
+        }
+        if segment_is_windows_device_or_invalid(segment) {
+            return .Err("prefix uses a reserved device name")
         }
     }
     .Ok(checked)
@@ -3802,6 +4262,25 @@ priv fn LocalStore.put_inner(
                 remove_quiet(path)
                 return .Err("symlink in local storage path: ${key}")
             }
+            // The object at the target must be the staging
+            // inode that was written and synced. A different
+            // inode means a swap inside the verify-to-rename
+            // window landed another file, or the parent was
+            // swapped and swapped back so the object landed
+            // outside and the old object is still here; either
+            // way the put did not land what was verified, so
+            // fail instead of reporting success. The foreign
+            // inode is left in place: it may be the previous
+            // object, and deleting it would compound the swap.
+            if staging_inode != 0 &&
+               (st.kind != .File || st.nlink > 1 ||
+                   st.dev != staging_dev ||
+                   st.inode != staging_inode ||
+                   st.inode_hi != staging_inode_hi) {
+                return .Err(
+                    "object was replaced during put: ${key}",
+                )
+            }
             if !parent_after_ok {
                 if staging_inode != 0 && st.dev == staging_dev &&
                    st.inode == staging_inode &&
@@ -3814,11 +4293,13 @@ priv fn LocalStore.put_inner(
             }
         }
         .Err(_) => {
-            if !parent_after_ok {
-                return .Err(
-                    "local storage parent was replaced during put: ${key}",
-                )
-            }
+            // The rename reported success but nothing is at
+            // the target: a parent swap-and-swap-back landed
+            // the object elsewhere, or it was removed in the
+            // window. Never report a put that is not there.
+            return .Err(
+                "object was replaced during put: ${key}",
+            )
         }
     }
     // Best-effort directory sync so the rename itself is durable;
@@ -4004,11 +4485,85 @@ priv fn LocalStore.delete_inner(
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let there = match try std.sys.Fs.exists(path) {
-        .Ok(v) => v,
+    // Only a single-link regular file is an object (the same
+    // rule get/head/exists apply): a directory is refused
+    // like a non-empty one, and a FIFO or hard link at the
+    // key reports absent and is left in place, so delete
+    // cannot remove a link naming a file outside the root.
+    // A symlink never gets here — checked_path refuses it.
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            if st.kind == .Dir {
+                return .Err("cannot delete ${key}")
+            }
+            if st.kind != .File || st.nlink > 1 {
+                return .Ok(false)
+            }
+        }
+        .Err(_) => return .Ok(false),
+    }
+    // Pin the parent directory and the target inode, as put
+    // pins its parent across the rename: remove() by name
+    // through a parent swapped for a symlink would delete a
+    // file outside the root, so both identities are
+    // re-verified immediately before the remove and the
+    // parent again after. The residual verify-to-remove
+    // window for an attacker who can already write inside
+    // the root remains (no descriptor-relative remove in
+    // Fs), but a swap is detected and reported instead of
+    // silently deleting through it.
+    let parent = match try std.path.parent(path) {
+        .Ok(dir) => dir.clone(),
+        .Err(_) => ".",
+    }
+    let parent_dev: u64 = 0
+    let parent_inode: u64 = 0
+    let parent_inode_hi: u64 = 0
+    match try std.sys.Fs.stat(parent) {
+        .Ok(st) => {
+            parent_dev = st.dev
+            parent_inode = st.inode
+            parent_inode_hi = st.inode_hi
+        }
+        .Err(_) => return .Err("cannot delete ${key}"),
+    }
+    let target_dev: u64 = 0
+    let target_inode: u64 = 0
+    let target_inode_hi: u64 = 0
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                return .Err("symlink in local storage path: ${key}")
+            }
+            target_dev = st.dev
+            target_inode = st.inode
+            target_inode_hi = st.inode_hi
+        }
+        .Err(_) => return .Ok(false),
+    }
+    match checked_path(store, key) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    let parent_ok = match try std.sys.Fs.stat(parent) {
+        .Ok(st) => parent_inode == 0 ||
+            (st.dev == parent_dev && st.inode == parent_inode &&
+                st.inode_hi == parent_inode_hi),
         .Err(_) => false,
     }
-    if !there { return .Ok(false) }
+    let target_ok = match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind != .Symlink &&
+            (target_inode == 0 ||
+                (st.dev == target_dev &&
+                    st.inode == target_inode &&
+                    st.inode_hi == target_inode_hi)),
+        .Err(_) => false,
+    }
+    if !parent_ok || !target_ok {
+        return .Err(
+            "local storage parent was replaced during delete: ${key}",
+        )
+    }
     // Same sentinel-identity gate as put's rename: a swapped
     // sentinel means the quota section may be shared, so the
     // delete is refused instead of crediting headroom twice.
@@ -4019,7 +4574,21 @@ priv fn LocalStore.delete_inner(
         .Err(m) => return .Err(m),
     }
     match try std.sys.Fs.remove(path) {
-        .Ok(_) => .Ok(true),
+        .Ok(_) => {
+            let parent_after_ok = match try std.sys.Fs.stat(parent) {
+                .Ok(st) => parent_inode == 0 ||
+                    (st.dev == parent_dev &&
+                        st.inode == parent_inode &&
+                        st.inode_hi == parent_inode_hi),
+                .Err(_) => false,
+            }
+            if !parent_after_ok {
+                return .Err(
+                    "local storage parent was replaced during delete: ${key}",
+                )
+            }
+            .Ok(true)
+        }
         .Err(_) => .Err("cannot delete ${key}"),
     }
 }
@@ -4048,14 +4617,13 @@ priv fn LocalStore.walk(
         .Err(_) => return .Err("cannot list local storage directory"),
     }
     for entry in entries {
-        if entry.name.is_empty() || entry.name == "." || entry.name == ".." ||
-           entry.name.contains("/") || entry.name.contains("\\") ||
-           segment_is_reserved_name(entry.name) ||
-           has_control_chars(entry.name) ||
-           segment_is_encoded_traversal(entry.name) ||
-           segment_has_foldable_separator(entry.name) ||
-           segment_is_foldable_dots(entry.name) ||
-           entry.name.ends_with(".") || entry.name.ends_with(" ") {
+        // One predicate for "a key could address this name":
+        // the same validation put/get/delete apply, so a
+        // planted bidi/device/ADS name is neither listed nor
+        // counted toward quota instead of listed-but-
+        // unaddressable and undeletable through the API.
+        if entry.name.is_empty() || entry.name.contains("/") ||
+           validate_local_key(entry.name) is .Err(_) {
             continue
         }
         let child_rel = if rel.is_empty() {
