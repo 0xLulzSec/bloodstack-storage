@@ -1750,3 +1750,55 @@ test "local quota sentinel directory plant refused" {
         tmp.close()?
     }
 }
+
+test "modified utf7 entity truncation and sentinel aliases refused" {
+    // Differential residual round: modified UTF-7 ("&" shift,
+    // "," for sextet 63), legacy/uppercase "&amp" layering,
+    // fullwidth/small-form code units reached via UTF-7 or
+    // character references, Unicode-space entity padding, a
+    // reference a truncating decoder folds to ".", and
+    // case/width/zero-width aliases of the reserved
+    // driver-internal names (the quota sentinel above all).
+    for bad in [
+        "&AC4ALgAv-secret", "&,w8-secret", "a&AFw-b",
+        "%26AC4ALgAv-secret",
+        "&amp#46;&amp#46;/secret", "&AMP;#46;&AMP;#46;/secret",
+        "&#65285;2e2e2fsecret", "+/wU-2e2e2fsecret",
+        "&#xfe52;&#xfe52;/secret", "&#xff61;&#xff61;/secret",
+        "+/lI-/secret", "+/2E-/secret",
+        "&#65291;AC4ALgAv-secret", "&#65286;AC4ALgAv-secret",
+        "..&#160;/secret", "..&#12288;/secret",
+        "&#x1002e;&#x1002e;/secret",
+    ] {
+        assert validate_key(bad) is .Err(_)
+        assert build_get(aws_config(), bad, 0) is .Err(_)
+        assert presign_get(aws_config(), bad, 60, 0) is .Err(_)
+    }
+    provide { std.sys.MemFs } {
+        let store = LocalStore {
+            root: "data", max_total_bytes: 100, max_objects: 10,
+        }
+        assert store.put("keep.txt", bytes_of("keep"), PutOptions {}) is .Ok(_)
+        for bad in [
+            ".BLOODSTACK-QUOTA", ".Bloodstack-Quota",
+            ".BLOODSTACK-TMP-x", "\u{ff0e}bloodstack-quota",
+            ".bloodstack\u{ff0d}quota",
+            ".bloodstack\u{200b}-quota",
+        ] {
+            assert store.put(bad, bytes_of("x"), PutOptions {}) is .Err(_)
+            assert store.get(bad) is .Err(_)
+            assert store.delete(bad) is .Err(_)
+            assert !store.exists(bad)
+        }
+        let prefixed = LocalStore {
+            root: "data", prefix: ".BLOODSTACK-tenant",
+            max_total_bytes: 100,
+        }
+        assert prefixed.put("a.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert body_is(store, "keep.txt", "keep")
+        assert store.put("My-File.TXT", bytes_of("x"), PutOptions {}) is .Ok(_)
+    }
+    assert validate_key("fish&chips.txt") is .Ok(_)
+    assert validate_key("rock&roll.txt") is .Ok(_)
+    assert validate_key("a&-b.txt") is .Ok(_)
+}

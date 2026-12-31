@@ -313,7 +313,18 @@ fn code_unit_is_traversal(value: u64) -> bool {
         value == 10743 || value == 10745 || value == 65307 ||
         value == 65108 || value == 65283 || value == 65342 ||
         value == 65294 || value == 12290 || value == 8228 ||
-        value == 8229
+        value == 8229 ||
+        // Small/halfwidth full stops, the fullwidth forms of
+        // "%"/"&"/"+"/","/"-" (which start or terminate another
+        // decoding layer after width folding), and Unicode
+        // space/BOM padding a dot segment can hide behind.
+        value == 65106 || value == 65377 ||
+        value == 65285 || value == 65286 || value == 65291 ||
+        value == 65292 || value == 65293 ||
+        value == 160 || value == 5760 ||
+        (value >= 8192 && value <= 8202) ||
+        value == 8232 || value == 8233 || value == 8239 ||
+        value == 8287 || value == 12288 || value == 65279
 }
 
 // Legacy %uXXXX escapes (old IIS) naming a traversal code
@@ -352,6 +363,15 @@ fn base64_value(b: u8) -> i64 {
     else { -1 }
 }
 
+// Modified UTF-7 (IMAP) shifts with "&" instead of "+" and
+// spells sextet 63 "," instead of "/": "&AC4ALgAv-" is the
+// same "../" and "&,w8-" the same fullwidth solidus.
+fn base64_value_modified(b: u8) -> i64 {
+    if b == 44 { 63 }
+    else if b == 47 { -1 }
+    else { base64_value(b) }
+}
+
 // UTF-7 shifted sequences ("+AC4ALgAv-" is "../", "+AFw-" is
 // a backslash, "+/w8-" a fullwidth solidus): a mail/HTML-era
 // decoder between here and the disk folds them before any
@@ -359,18 +379,26 @@ fn base64_value(b: u8) -> i64 {
 // so a sequence can span what looks like a segment boundary.
 // "+-" is the literal-plus escape and stays legal, as does a
 // "+" whose shifted units name nothing traversal-relevant
-// ("my+file-name.txt").
+// ("my+file-name.txt"). The modified UTF-7 "&" shift (with
+// "&-" as its literal-ampersand escape) is refused on the
+// same terms, so an ordinary "fish&chips.txt" stays legal.
 fn bytes_have_utf7_traversal(data: Vec<u8>) -> bool {
     let i: u64 = 0
     loop {
         if i >= data.len() { break }
-        if data[i] == 43 && i + 1 < data.len() && data[i + 1] != 45 {
+        if (data[i] == 43 || data[i] == 38) &&
+           i + 1 < data.len() && data[i + 1] != 45 {
+            let modified = data[i] == 38
             let bits: u64 = 0
             let nbits: u64 = 0
             let j = i + 1
             loop {
                 if j >= data.len() { break }
-                let sextet = base64_value(data[j])
+                let sextet = if modified {
+                    base64_value_modified(data[j])
+                } else {
+                    base64_value(data[j])
+                }
                 if sextet < 0 { break }
                 bits = bits * 64 + sextet.to_u64()
                 nbits = nbits + 6
@@ -402,6 +430,14 @@ fn bytes_have_entity_traversal(data: Vec<u8>) -> bool {
     for named in [
         "&period;", "&sol;", "&bsol;", "&semi;", "&percnt;",
         "&plus;", "&amp;", "&Tab;", "&NewLine;",
+        // Uppercase and legacy semicolon-less "&amp" start a
+        // second entity layer ("&amp#46;" / "&AMP;#46;"), and
+        // named space/zero-width padding hides a dot segment
+        // the same way its numeric form does.
+        "&AMP;", "&amp#", "&AMP#",
+        "&nbsp;", "&nbsp/", "&ensp;", "&emsp;", "&thinsp;",
+        "&hairsp;", "&ZeroWidthSpace;", "&zwnj;", "&zwj;",
+        "&shy;",
     ] {
         let needle = bytes_of(named)
         let at: u64 = 0
@@ -432,6 +468,7 @@ fn bytes_have_entity_traversal(data: Vec<u8>) -> bool {
                 j = j + 1
             }
             let value: u64 = 0
+            let value_mod: u64 = 0
             let digits: u64 = 0
             loop {
                 if j >= data.len() { break }
@@ -444,10 +481,18 @@ fn bytes_have_entity_traversal(data: Vec<u8>) -> bool {
                 if value <= 1114111 {
                     value = value * base + digit.to_u64()
                 }
+                value_mod =
+                    (value_mod * base + digit.to_u64()) % 65536
                 digits = digits + 1
                 j = j + 1
             }
-            if digits > 0 && code_unit_is_traversal(value) {
+            // A decoder that truncates the reference to a
+            // 16-bit code unit sees "&#x1002e;" as "." even
+            // though the full value is out of range.
+            if digits > 0 &&
+               (code_unit_is_traversal(value) ||
+                   (value > 65535 &&
+                       code_unit_is_traversal(value_mod))) {
                 return true
             }
             if j > i + 2 { i = j; continue }
@@ -3167,6 +3212,29 @@ pub fn local_store(root: str) -> LocalStore {
     LocalStore { root: root.clone() }
 }
 
+// A driver-internal name under the aliases a case-insensitive
+// or width-folding filesystem layer resolves to the same
+// file: ".BLOODSTACK-QUOTA" (Windows/macOS) or a fullwidth
+// dot/hyphen or zero-width-padded spelling would otherwise
+// address the quota sentinel or a staging file directly.
+fn segment_is_reserved_name(segment: str) -> bool {
+    let folded = lower(segment)
+        .replace("\u{ff0e}", ".")
+        .replace("\u{fe52}", ".")
+        .replace("\u{ff61}", ".")
+        .replace("\u{3002}", ".")
+        .replace("\u{ff0d}", "-")
+        .replace("\u{2212}", "-")
+        .replace("\u{2010}", "-")
+        .replace("\u{2011}", "-")
+        .replace("\u{200b}", "")
+        .replace("\u{200c}", "")
+        .replace("\u{200d}", "")
+        .replace("\u{feff}", "")
+    folded.starts_with(".bloodstack-") ||
+        folded.starts_with("..bloodstack-")
+}
+
 fn validate_local_key(key: str) -> Result<str, str> {
     let checked = match validate_key(key) {
         .Ok(v) => v,
@@ -3182,8 +3250,7 @@ fn validate_local_key(key: str) -> Result<str, str> {
     // prefix keeps them out of listings without ever hiding a
     // real object.
     for segment in checked.split("/") {
-        if segment.starts_with(".bloodstack-") ||
-           segment.starts_with("..bloodstack-") {
+        if segment_is_reserved_name(segment) {
             return .Err("key uses a reserved name")
         }
     }
@@ -3219,8 +3286,7 @@ fn validate_local_prefix(prefix: str) -> Result<str, str> {
         .Err(m) => return .Err(m),
     }
     for segment in checked.split("/") {
-        if segment.starts_with(".bloodstack-") ||
-           segment.starts_with("..bloodstack-") {
+        if segment_is_reserved_name(segment) {
             return .Err("prefix uses a reserved name")
         }
     }
@@ -3984,8 +4050,7 @@ priv fn LocalStore.walk(
     for entry in entries {
         if entry.name.is_empty() || entry.name == "." || entry.name == ".." ||
            entry.name.contains("/") || entry.name.contains("\\") ||
-           entry.name.starts_with(".bloodstack-") ||
-           entry.name.starts_with("..bloodstack-") ||
+           segment_is_reserved_name(entry.name) ||
            has_control_chars(entry.name) ||
            segment_is_encoded_traversal(entry.name) ||
            segment_has_foldable_separator(entry.name) ||

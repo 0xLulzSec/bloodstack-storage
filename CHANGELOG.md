@@ -5,6 +5,34 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- Differential residual round: modified UTF-7 (`&AC4ALgAv-`,
+  `&,w8-`), legacy/uppercase `&amp` entity layering
+  (`&amp#46;`, `&AMP;#46;`), fullwidth/small-form code units
+  reached via UTF-7 or character references (`&#65285;`,
+  `&#xfe52;`), Unicode-space entity padding, and numeric
+  references a truncating decoder folds to a dot
+  (`&#x1002e;`) are refused in keys/prefixes; ordinary
+  ampersand names stay legal. Reserved driver-internal names
+  now also refuse case/width/zero-width aliases
+  (`.BLOODSTACK-QUOTA`, fullwidth dot/hyphen spellings) in
+  local keys, prefixes, and listings, so the quota sentinel
+  cannot be addressed directly on a case-insensitive or
+  width-folding filesystem. One test added (52 total).
+- Differential round 3: UTF-7 shifted sequences
+  (`+AC4ALgAv-` for `../`, including base64 spanning a
+  segment boundary and layered `%`/`+`/`&` forms), HTML/XML
+  character references (decimal/hex/semicolon-less/named,
+  percent-encoded and layered), and backslash octal/hex/
+  unicode escapes (`\056\056\057`) are refused in
+  keys/prefixes; ordinary plus/ampersand names stay legal.
+  The quota-lock sentinel is now claimed with CreateNew
+  before locking (`lock_path` does not create it), its
+  dev/inode identity is pinned across the lock, a sentinel
+  deleted or swapped under the lock fails closed instead of
+  being ignored, and identity is re-verified before the
+  rename/remove and before release. Two tests added (51
+  total).
+
 - Audit fix (2026-12-31 report): CRLF/Host/URL injection is
   refused in every S3 builder field (access key, region,
   session token, bucket, endpoint base path, `x-amz-meta-*`

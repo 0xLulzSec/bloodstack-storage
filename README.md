@@ -215,12 +215,20 @@ normalize them — which could move a presigned URL outside the
 prefix it was signed for. The disguised forms are rejected too:
 percent-encoded or double-encoded dot/slash/backslash segments
 (`%2e%2e%2f`, `..%2f`, `%252e%252e`), overlong UTF-8 escapes
-(`%c0%ae`), legacy `%uXXXX` escapes, encoded `;` parameters and
+(`%c0%ae`), legacy `%uXXXX` escapes, UTF-7 and modified UTF-7 shifted
+sequences (`+AC4ALgAv-` and `&AC4ALgAv-` are both `../`,
+including forms spanning a segment boundary), HTML/XML
+character references (`&#46;&#46;&#47;`,
+`&period;&period;&sol;`, legacy `&amp#46;`, and references a
+truncating decoder folds to a dot), backslash octal/hex/unicode escapes
+(`\056\056\057`), encoded `;` parameters and
 trailing dot/space padding (`..%3b`, `..%20`), `..;` path
 parameters, segments ending in a dot or space (`a./b`,
 `file.txt.`, which Windows/SMB layers strip to a different
 name), and Unicode lookalikes that fold to dots or separators.
-A literal percent key stays legal (`100%25`, `a%20b`), and a
+A literal percent key stays legal (`100%25`, `a%20b`), as do
+ordinary plus/ampersand names (`my+file-name.txt`,
+`fish&chips.txt`), and a
 list-prefix filter may still end in a dot (`file.`).
 
 ```blood
@@ -254,10 +262,15 @@ one key, cannot spend the same headroom twice), and a
 past which listing fails explicitly instead of returning a
 partial result. `list_objects_page(prefix, delimiter, max_keys,
 continuation_token)` pages a listing S3-style. A quota-lock
-sentinel planted as a symlink/hard link is
-refused before locking, the joined prefix + key length is
+sentinel planted as a symlink/hard link/directory is
+refused before locking, its dev/inode identity is pinned
+across the lock and re-verified before the rename/remove
+and before release (a sentinel swapped or deleted under
+the lock fails the operation closed), the joined prefix + key length is
 capped at 1024 bytes, `.bloodstack-*` store prefixes are
-reserved like key segments. Set `page_token_secret` (at least
+reserved like key segments, including case/width/zero-width
+aliases of the reserved names (`.BLOODSTACK-QUOTA` cannot
+address the sentinel on a case-insensitive filesystem). Set `page_token_secret` (at least
 16 characters) to make continuation tokens HMAC-signed and bound to their
 prefix/delimiter, so forged or cross-prefix tokens are refused
 instead of silently skipping entries. Head takes its size from stat; the content type
@@ -295,7 +308,7 @@ never reports as an active type.
 
 ```bash
 blood check
-blood test    # 49 tests, including published SigV4 vectors
+blood test    # 52 tests, including published SigV4 vectors
 cd examples && blood run     # example: signed requests, presigned URL, local driver
 ```
 
