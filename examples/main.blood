@@ -1,0 +1,56 @@
+namespace bloodstack_storage
+
+// Example: sign S3-compatible requests and a presigned URL with fixed
+// example credentials and a fixed clock, then run the same operations
+// against the local filesystem driver under MemFs.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let config = Config {
+        endpoint: "https://s3.example.com",
+        region_name: "us-east-1",
+        bucket: "photos",
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    }
+    let now: u64 = 1369353600
+    let put = build_put(
+        config, "cats/miso.jpg", bytes_of("fake-jpeg-bytes"),
+        PutOptions { content_type: "image/jpeg", metadata: [("owner", "ana")] },
+        now,
+    )
+    match put {
+        .Ok(req) => std.sys.Stdio.write_out(
+            "${req.method} ${req.url}\nsignature=${req.signature}\n",
+        )?,
+        .Err(m) => std.sys.Stdio.write_out("put error: ${m}\n")?,
+    }
+    match presign_get(config, "cats/miso.jpg", 3600, now) {
+        .Ok(url) => std.sys.Stdio.write_out("presigned: ${url}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("presign error: ${m}\n")?,
+    }
+    match build_list(config, "cats/", "/", "", 100, now) {
+        .Ok(req) => std.sys.Stdio.write_out("list: ${req.url}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("list error: ${m}\n")?,
+    }
+
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        let _ = store.put("cats/miso.jpg", bytes_of("fake-jpeg-bytes"), PutOptions {})
+        let _ = store.put("cats/nori.jpg", bytes_of("more-bytes"), PutOptions {})
+        let _ = store.put("dogs/rex.jpg", bytes_of("dog-bytes"), PutOptions {})
+        match store.list_objects("cats/", "") {
+            .Ok(listing) => {
+                for obj in listing.objects {
+                    std.sys.Stdio.write_out(
+                        "local ${obj.key} ${obj.size} bytes ${obj.content_type}\n",
+                    )?
+                }
+            }
+            .Err(m) => std.sys.Stdio.write_out("local list error: ${m}\n")?,
+        }
+        match store.get("cats/miso.jpg") {
+            .Ok(bytes) => std.sys.Stdio.write_out("local get: ${bytes.len()} bytes\n")?,
+            .Err(m) => std.sys.Stdio.write_out("local get error: ${m}\n")?,
+        }
+    }
+}

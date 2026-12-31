@@ -1,0 +1,299 @@
+namespace bloodstack_storage
+
+fn aws_config() -> Config {
+    Config {
+        endpoint: "https://s3.amazonaws.com",
+        region_name: "us-east-1",
+        bucket: "examplebucket",
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    }
+}
+
+fn ok_req(r: Result<Request, str>) -> Request {
+    match r { .Ok(v) => v.clone(), .Err(m) => Request { method: "ERR:${m}" } }
+}
+
+fn ok_str(r: Result<str, str>) -> str {
+    match r { .Ok(v) => v.clone(), .Err(m) => "ERR:${m}" }
+}
+
+fn header(req: Request, name: str) -> str {
+    for h in req.headers {
+        if h.0 == name { return h.1.clone() }
+    }
+    ""
+}
+
+test "sha256 and hmac known values" {
+    assert sha256_hex(bytes_of("")) == EMPTY_SHA256
+    assert sha256_hex(bytes_of("abc")) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let key = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        key.push(11)
+        i = i + 1
+    }
+    assert hex_encode(hmac_sha256(key, bytes_of("Hi There"))) ==
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+}
+
+test "amz date formatting" {
+    assert amz_date(0) == "19700101T000000Z"
+    assert date_stamp(0) == "19700101"
+    assert amz_date(1369353600) == "20130524T000000Z"
+    assert amz_date(1440938160) == "20150830T123600Z"
+    assert amz_date(1700000000) == "20231114T221320Z"
+    assert amz_date(951782400) == "20000229T000000Z"
+}
+
+test "uri encoding" {
+    assert uri_encode("abc-_.~09", true) == "abc-_.~09"
+    assert uri_encode("a b+c/d", true) == "a%20b%2Bc%2Fd"
+    assert uri_encode("a/b c", false) == "a/b%20c"
+    assert uri_encode("é", true) == "%C3%A9"
+    assert canonical_key_uri("cats/my cat.jpg") == "/cats/my%20cat.jpg"
+}
+
+test "canonical query sorting and encoding" {
+    assert canonical_query([("b", "2"), ("a", "1")]) == "a=1&b=2"
+    assert canonical_query([("a", "x y"), ("a", "b")]) == "a=b&a=x%20y"
+    assert canonical_query([]) == ""
+}
+
+test "canonical headers lowercase sort collapse merge" {
+    let (block, signed) = canonical_headers([
+        ("X-Amz-Date", "20130524T000000Z"),
+        ("Host", "examplebucket.s3.amazonaws.com"),
+        ("x-test", "  a   b "),
+        ("x-test", "c"),
+    ])
+    assert signed == "host;x-amz-date;x-test"
+    assert block ==
+        "host:examplebucket.s3.amazonaws.com\nx-amz-date:20130524T000000Z\nx-test:a b,c\n"
+}
+
+// Published SigV4 test-suite vector "get-vanilla": service "service",
+// region us-east-1, 20150830T123600Z.
+test "sigv4 get-vanilla test suite vector" {
+    let (canonical, signed) = canonical_request(
+        "GET", "/", "",
+        [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")],
+        EMPTY_SHA256,
+    )
+    assert signed == "host;x-amz-date"
+    assert sha256_hex(bytes_of(canonical)) ==
+        "bb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63"
+    let scope = credential_scope("20150830", "us-east-1", "service")
+    let to_sign = string_to_sign("20150830T123600Z", scope, canonical)
+    let signature = sigv4_signature(
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "20150830", "us-east-1", "service", to_sign,
+    )
+    assert signature ==
+        "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+}
+
+// Published S3 documentation example: GET examplebucket/test.txt with
+// a Range header, signed 20130524T000000Z.
+test "s3 documentation ranged get vector" {
+    let req = ok_req(build_get_range(aws_config(), "test.txt", 0, 9, 1369353600))
+    assert req.method == "GET"
+    assert req.url == "https://examplebucket.s3.amazonaws.com/test.txt"
+    assert req.signature ==
+        "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert header(req, "authorization").contains(
+        "Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request",
+    )
+    assert header(req, "authorization").contains(
+        "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date",
+    )
+    assert header(req, "x-amz-content-sha256") == EMPTY_SHA256
+}
+
+// Published S3 documentation presigned URL example: same bucket/key,
+// 86400 second expiry from 20130524T000000Z.
+test "s3 documentation presigned url vector" {
+    let url = ok_str(presign_get(aws_config(), "test.txt", 86400, 1369353600))
+    assert url ==
+        "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+}
+
+test "put builder signs payload and metadata" {
+    let body = bytes_of("hello")
+    let req = ok_req(build_put(
+        aws_config(), "a/b.txt", body,
+        PutOptions {
+            content_type: "text/plain",
+            cache_control: "max-age=60",
+            metadata: [("Owner", "ana")],
+        },
+        1369353600,
+    ))
+    assert req.method == "PUT"
+    assert req.payload_hash ==
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert header(req, "content-type") == "text/plain"
+    assert header(req, "x-amz-meta-owner") == "ana"
+    assert header(req, "content-length") == "5"
+    assert req.canonical_request.contains("content-type:text/plain\n")
+    assert req.body.len() == 5
+}
+
+test "path style endpoint with port and base path" {
+    let config = Config {
+        endpoint: "http://localhost:9000/storage",
+        region_name: "eu-west-1",
+        bucket: "photos",
+        access_key: "ak",
+        secret_key: "sk",
+        path_style: true,
+    }
+    let req = ok_req(build_get(config, "cats/miso cat.jpg", 1369353600))
+    assert req.host == "localhost:9000"
+    assert req.url == "http://localhost:9000/storage/photos/cats/miso%20cat.jpg"
+    let listing = ok_req(build_list(config, "cats/", "/", "", 50, 1369353600))
+    assert listing.url ==
+        "http://localhost:9000/storage/photos?delimiter=%2F&list-type=2&max-keys=50&prefix=cats%2F"
+}
+
+test "prefix and session token" {
+    let config = aws_config()
+    config.prefix = "tenant-7"
+    config.session_token = "token-123"
+    let req = ok_req(build_delete(config, "a.txt", 1369353600))
+    assert req.path == "/tenant-7/a.txt"
+    assert header(req, "x-amz-security-token") == "token-123"
+    let url = ok_str(presign_put(config, "a.txt", 60, 1369353600))
+    assert url.contains("X-Amz-Security-Token=token-123")
+    assert url.contains("/tenant-7/a.txt?")
+}
+
+test "head and delete builders" {
+    let head = ok_req(build_head(aws_config(), "test.txt", 1369353600))
+    assert head.method == "HEAD"
+    let del = ok_req(build_delete(aws_config(), "test.txt", 1369353600))
+    assert del.method == "DELETE"
+    assert head.signature != del.signature
+}
+
+test "builder validation errors" {
+    assert build_get(aws_config(), "", 0) is .Err(_)
+    assert build_get(aws_config(), "/abs.txt", 0) is .Err(_)
+    assert build_get(aws_config(), "a\r\nb", 0) is .Err(_)
+    let no_bucket = aws_config()
+    no_bucket.bucket = ""
+    assert build_get(no_bucket, "a.txt", 0) is .Err(_)
+    assert presign_get(aws_config(), "a.txt", 0, 0) is .Err(_)
+    assert presign_get(aws_config(), "a.txt", 604801, 0) is .Err(_)
+    assert presign(aws_config(), "POST", "a.txt", 60, 0) is .Err(_)
+    let bad_endpoint = aws_config()
+    bad_endpoint.endpoint = "ftp://example.com"
+    assert build_get(bad_endpoint, "a.txt", 0) is .Err(_)
+}
+
+test "parse list xml" {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>photos</Name><Prefix>cats/</Prefix><IsTruncated>true</IsTruncated><Contents><Key>cats/miso.jpg</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;abc123&quot;</ETag><Size>1234</Size><StorageClass>STANDARD</StorageClass></Contents><Contents><Key>cats/a&amp;b.jpg</Key><ETag>&quot;def&quot;</ETag><Size>7</Size></Contents><CommonPrefixes><Prefix>cats/kittens/</Prefix></CommonPrefixes><NextContinuationToken>tok-2</NextContinuationToken></ListBucketResult>"
+    let listing = parse_list_xml(xml)
+    assert listing.objects.len() == 2
+    assert listing.objects[0].key == "cats/miso.jpg"
+    assert listing.objects[0].size == 1234
+    assert listing.objects[0].etag == "\"abc123\""
+    assert listing.objects[0].storage_class == "STANDARD"
+    assert listing.objects[1].key == "cats/a&b.jpg"
+    assert listing.common_prefixes.len() == 1
+    assert listing.common_prefixes[0] == "cats/kittens/"
+    assert listing.is_truncated
+    assert listing.next_token == "tok-2"
+}
+
+test "parse error xml" {
+    let xml = "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>"
+    assert parse_error_xml(xml) == "NoSuchKey: The specified key does not exist."
+    assert parse_error_xml("<html>nope</html>") == ""
+}
+
+test "guess content type" {
+    assert guess_content_type("a/b.JPG") == "image/jpeg"
+    assert guess_content_type("index.html") == "text/html"
+    assert guess_content_type("data.bin") == "application/octet-stream"
+}
+
+test "local driver round trip" {
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        let put = store.put("cats/miso.jpg", bytes_of("jpeg-bytes"), PutOptions {})
+        assert match put {
+            .Ok(info) => info.size == 10 && info.content_type == "image/jpeg",
+            .Err(_) => false,
+        }
+        let _ = store.put("cats/kittens/pip.jpg", bytes_of("pip"), PutOptions {})
+        let _ = store.put("dogs/rex.jpg", bytes_of("rex!"), PutOptions {})
+        assert store.exists("cats/miso.jpg")
+        assert !store.exists("cats/nope.jpg")
+        match store.get("cats/miso.jpg") {
+            .Ok(bytes) => assert bytes.len() == 10,
+            .Err(_) => assert false,
+        }
+        assert store.get("cats/nope.jpg") is .Err(_)
+        match store.head("dogs/rex.jpg") {
+            .Ok(info) => assert info.size == 4 && info.etag.len() == 66,
+            .Err(_) => assert false,
+        }
+        match store.list_objects("", "") {
+            .Ok(listing) => {
+                assert listing.objects.len() == 3
+                assert listing.objects[0].key == "cats/kittens/pip.jpg"
+                assert listing.objects[2].key == "dogs/rex.jpg"
+            }
+            .Err(_) => assert false,
+        }
+        match store.list_objects("cats/", "/") {
+            .Ok(listing) => {
+                assert listing.objects.len() == 1
+                assert listing.objects[0].key == "cats/miso.jpg"
+                assert listing.common_prefixes.len() == 1
+                assert listing.common_prefixes[0] == "cats/kittens/"
+            }
+            .Err(_) => assert false,
+        }
+        match store.delete("cats/miso.jpg") {
+            .Ok(was_there) => assert was_there,
+            .Err(_) => assert false,
+        }
+        match store.delete("cats/miso.jpg") {
+            .Ok(was_there) => assert !was_there,
+            .Err(_) => assert false,
+        }
+        assert !store.exists("cats/miso.jpg")
+    }
+}
+
+test "local driver rejects escaping keys" {
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        assert store.put("../escape.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.put("a/../../escape.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.put("a\\b.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.put("a//b.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert store.get("../escape.txt") is .Err(_)
+        assert store.path_for("ok/file.txt") is .Ok(_)
+    }
+}
+
+test "local driver prefix" {
+    provide { std.sys.MemFs } {
+        let store = LocalStore { root: "data", prefix: "tenant-7" }
+        let _ = store.put("a.txt", bytes_of("hello"), PutOptions {})
+        assert store.exists("a.txt")
+        match store.list_objects("", "") {
+            .Ok(listing) => {
+                assert listing.objects.len() == 1
+                assert listing.objects[0].key == "a.txt"
+            }
+            .Err(_) => assert false,
+        }
+    }
+}

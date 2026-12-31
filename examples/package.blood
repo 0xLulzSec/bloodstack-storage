@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_storage; not part of the library.
+Package {
+    name: "bloodstack_storage_example"
+    version: "0.1.0"
+    entry: "bloodstack_storage.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "bloodstack_storage", source: .Path { path: ".." }, caps: [] }
+    ]
+}

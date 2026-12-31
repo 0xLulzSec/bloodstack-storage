@@ -1,0 +1,989 @@
+namespace bloodstack_storage
+
+// bloodstack-storage: object storage in pure Blood Lang.
+//
+// Two drivers share one shape (put / get / head / delete / list):
+//
+//   - S3-compatible: SigV4-signed request builders for any endpoint
+//     that speaks the S3 API (path-style or virtual-host style), plus
+//     presigned URLs. Builders return a ready-to-send Request value;
+//     the caller owns the HTTP transport, so this package needs no
+//     socket or TLS capability of its own.
+//   - Local filesystem: the same operations against a root directory,
+//     for development, tests, and single-node deployments.
+//
+// Time is explicit: signing functions take `now_epoch` (seconds since
+// the Unix epoch, UTC), which keeps signatures deterministic and
+// testable against published SigV4 vectors.
+
+pub struct Config {
+    pub endpoint: str = "https://s3.amazonaws.com",
+    pub region_name: str = "us-east-1",
+    pub bucket: str = "",
+    pub access_key: str = "",
+    pub secret_key: str = "",
+    pub session_token: str = "",
+    // true: endpoint/bucket/key ; false: bucket.endpoint-host/key
+    pub path_style: bool = false,
+    // Prepended to every key (a trailing slash is added when needed).
+    pub prefix: str = "",
+}
+
+pub struct PutOptions {
+    pub content_type: str = "application/octet-stream",
+    pub cache_control: str = "",
+    pub storage_class: str = "",
+    pub metadata: Vec<(str, str)> = [],
+}
+
+pub struct Request {
+    pub method: str = "",
+    pub url: str = "",
+    pub host: str = "",
+    pub path: str = "",
+    pub query: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    pub payload_hash: str = "",
+    pub signature: str = "",
+    pub canonical_request: str = "",
+    pub string_to_sign: str = "",
+}
+
+pub struct ObjectInfo {
+    pub key: str = "",
+    pub size: u64 = 0,
+    pub etag: str = "",
+    pub content_type: str = "",
+    pub last_modified: str = "",
+    pub storage_class: str = "",
+}
+
+pub struct ListResult {
+    pub objects: Vec<ObjectInfo> = [],
+    pub common_prefixes: Vec<str> = [],
+    pub is_truncated: bool = false,
+    pub next_token: str = "",
+}
+
+pub const EMPTY_SHA256: str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+pub const UNSIGNED_PAYLOAD: str = "UNSIGNED-PAYLOAD"
+
+// ---------- byte / text helpers ----------
+
+pub fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn vec_of_32(a: [u8; 32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in a { out.push(b) }
+    out
+}
+
+pub fn hex_encode(data: Vec<u8>) -> str {
+    let HEX: str = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    for b in data {
+        buf.push_byte(HEX.byte(b.to_u64() / 16))
+        buf.push_byte(HEX.byte(b.to_u64() % 16))
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn sha256_hex(data: Vec<u8>) -> str {
+    hex_encode(vec_of_32(std.crypto.sha256(data)))
+}
+
+pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    vec_of_32(std.crypto.hmac_sha256(key, data))
+}
+
+fn lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn trim(s: str) -> str { s.trim().clone() }
+
+// Collapse runs of spaces/tabs to one space and trim, per SigV4
+// canonical header rules.
+fn collapse_ws(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let pending_space = false
+    let started = false
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 32 || b == 9 {
+            if started { pending_space = true }
+        } else {
+            if pending_space { buf.push_byte(32); pending_space = false }
+            buf.push_byte(b)
+            started = true
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn has_bad_header_chars(s: str) -> bool {
+    s.contains("\r") || s.contains("\n")
+}
+
+// ---------- percent encoding ----------
+
+fn is_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+}
+
+// RFC 3986 encoding as SigV4 requires: unreserved bytes pass through,
+// everything else is %XX with uppercase hex. A slash passes only when
+// encode_slash is false (object keys keep their segment separators).
+pub fn uri_encode(s: str, encode_slash: bool) -> str {
+    let HEX: str = "0123456789ABCDEF"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if is_unreserved(b) || (b == 47 && !encode_slash) {
+            buf.push_byte(b)
+        } else {
+            buf.push_byte(37)
+            buf.push_byte(HEX.byte(b.to_u64() / 16))
+            buf.push_byte(HEX.byte(b.to_u64() % 16))
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// Canonical URI for an object key: leading slash plus the encoded key.
+pub fn canonical_key_uri(key: str) -> str {
+    "/${uri_encode(key, false)}"
+}
+
+// ---------- dates (UTC, from epoch seconds) ----------
+
+fn pad2(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+fn pad4(n: u64) -> str {
+    if n < 10 { "000${n}" }
+    else if n < 100 { "00${n}" }
+    else if n < 1000 { "0${n}" }
+    else { "${n}" }
+}
+
+// Civil date from days since epoch (Howard Hinnant's algorithm).
+fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+// "20130524T000000Z" form used by x-amz-date and presigned URLs.
+pub fn amz_date(now_epoch: u64) -> str {
+    let days = now_epoch / 86400
+    let secs = now_epoch % 86400
+    let (y, m, d) = civil(days)
+    "${pad4(y)}${pad2(m)}${pad2(d)}T${pad2(secs / 3600)}${pad2((secs % 3600) / 60)}${pad2(secs % 60)}Z"
+}
+
+// "20130524" credential-scope date stamp.
+pub fn date_stamp(now_epoch: u64) -> str {
+    let (y, m, d) = civil(now_epoch / 86400)
+    "${pad4(y)}${pad2(m)}${pad2(d)}"
+}
+
+// ---------- SigV4 core ----------
+
+fn sort_pairs(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = pairs.clone()
+    let n = out.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let j: u64 = 0
+        loop {
+            if j + 1 >= n - i { break }
+            let a = out[j].clone()
+            let b = out[j + 1].clone()
+            if a.0 > b.0 || (a.0 == b.0 && a.1 > b.1) {
+                out[j] = b.clone()
+                out[j + 1] = a.clone()
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+// Canonical query string: each name/value uri-encoded, sorted by
+// encoded name then value, joined with &.
+pub fn canonical_query(pairs: Vec<(str, str)>) -> str {
+    let encoded = Vec.new<(str, str)>()
+    for p in pairs {
+        encoded.push((uri_encode(p.0, true), uri_encode(p.1, true)))
+    }
+    let sorted = sort_pairs(encoded)
+    let parts = Vec.new<str>()
+    for p in sorted { parts.push("${p.0}=${p.1}") }
+    std.text.join(parts, "&")
+}
+
+// Canonical headers block plus the signed-headers list. Header names
+// are lowercased, values whitespace-collapsed, entries sorted by name;
+// repeated names merge with commas in sorted-value order.
+pub fn canonical_headers(headers: Vec<(str, str)>) -> (str, str) {
+    let lowered = Vec.new<(str, str)>()
+    for h in headers {
+        lowered.push((lower(trim(h.0)), collapse_ws(h.1)))
+    }
+    let sorted = sort_pairs(lowered)
+    let block = ""
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= sorted.len() { break }
+        let name = sorted[i].0.clone()
+        let value = sorted[i].1.clone()
+        i = i + 1
+        loop {
+            if i >= sorted.len() || sorted[i].0 != name { break }
+            value = "${value},${sorted[i].1}"
+            i = i + 1
+        }
+        block = "${block}${name}:${value}\n"
+        names.push(name)
+    }
+    (block, std.text.join(names, ";"))
+}
+
+pub fn canonical_request(
+    method: str,
+    uri: str,
+    query: str,
+    headers: Vec<(str, str)>,
+    payload_hash: str,
+) -> (str, str) {
+    let (block, signed) = canonical_headers(headers)
+    let cr = "${method}\n${uri}\n${query}\n${block}\n${signed}\n${payload_hash}"
+    (cr, signed)
+}
+
+pub fn credential_scope(stamp: str, region_name: str, service: str) -> str {
+    "${stamp}/${region_name}/${service}/aws4_request"
+}
+
+pub fn string_to_sign(amz: str, scope: str, canonical: str) -> str {
+    "AWS4-HMAC-SHA256\n${amz}\n${scope}\n${sha256_hex(bytes_of(canonical))}"
+}
+
+// kSigning derivation: HMAC chain over date, region, service.
+pub fn signing_key(secret: str, stamp: str, region_name: str, service: str) -> Vec<u8> {
+    let k_date = hmac_sha256(bytes_of("AWS4${secret}"), bytes_of(stamp))
+    let k_region = hmac_sha256(k_date, bytes_of(region_name))
+    let k_service = hmac_sha256(k_region, bytes_of(service))
+    hmac_sha256(k_service, bytes_of("aws4_request"))
+}
+
+pub fn sigv4_signature(
+    secret: str,
+    stamp: str,
+    region_name: str,
+    service: str,
+    to_sign: str,
+) -> str {
+    hex_encode(hmac_sha256(
+        signing_key(secret, stamp, region_name, service),
+        bytes_of(to_sign),
+    ))
+}
+
+// ---------- key / config validation ----------
+
+pub fn validate_key(key: str) -> Result<str, str> {
+    if key.is_empty() { return .Err("key is empty") }
+    if key.len() > 1024 { return .Err("key exceeds 1024 bytes") }
+    if has_bad_header_chars(key) || key.contains("\u{0}") {
+        return .Err("key contains control characters")
+    }
+    if key.starts_with("/") { return .Err("key must not start with /") }
+    .Ok(key.clone())
+}
+
+fn full_key(config: Config, key: str) -> str {
+    if config.prefix.is_empty() {
+        key.clone()
+    } else if config.prefix.ends_with("/") {
+        "${config.prefix}${key}"
+    } else {
+        "${config.prefix}/${key}"
+    }
+}
+
+fn validate_config(config: Config) -> Result<str, str> {
+    if config.bucket.is_empty() { return .Err("bucket is empty") }
+    if config.access_key.is_empty() { return .Err("access_key is empty") }
+    if config.secret_key.is_empty() { return .Err("secret_key is empty") }
+    if config.region_name.is_empty() { return .Err("region_name is empty") }
+    if has_bad_header_chars(config.bucket) || config.bucket.contains("/") {
+        return .Err("bucket name is invalid")
+    }
+    .Ok("ok")
+}
+
+struct Endpoint {
+    scheme: str = "https",
+    host: str = "",
+    base_path: str = "",
+}
+
+fn parse_endpoint(endpoint: str) -> Result<Endpoint, str> {
+    let text = trim(endpoint)
+    let scheme = "https"
+    let rest = text.clone()
+    if text.starts_with("https://") {
+        rest = text[8..text.len()].clone()
+    } else if text.starts_with("http://") {
+        scheme = "http"
+        rest = text[7..text.len()].clone()
+    } else if text.contains("://") {
+        return .Err("endpoint scheme must be http or https")
+    }
+    if rest.is_empty() { return .Err("endpoint host is empty") }
+    let host = rest.clone()
+    let base = ""
+    let slash = try rest.find("/")
+    match slash {
+        .Ok(at) => {
+            host = rest[0..at].clone()
+            base = rest[at..rest.len()].clone()
+            if base == "/" { base = "" }
+            if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+        }
+        .Err(_) => {}
+    }
+    if host.is_empty() || has_bad_header_chars(host) || host.contains(" ") {
+        return .Err("endpoint host is invalid")
+    }
+    .Ok(Endpoint { scheme, host, base_path: base })
+}
+
+// Host and canonical path for a bucket/key under the chosen style.
+fn host_and_path(
+    config: Config,
+    key: str,
+) -> Result<(str, str, str), str> {
+    let ep = match parse_endpoint(config.endpoint) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if config.path_style {
+        let path = if key.is_empty() {
+            "${ep.base_path}/${uri_encode(config.bucket, true)}"
+        } else {
+            "${ep.base_path}/${uri_encode(config.bucket, true)}${canonical_key_uri(key)}"
+        }
+        .Ok((ep.scheme, ep.host, path))
+    } else {
+        let host = "${config.bucket}.${ep.host}"
+        let path = if key.is_empty() {
+            if ep.base_path.is_empty() { "/" } else { ep.base_path.clone() }
+        } else {
+            "${ep.base_path}${canonical_key_uri(key)}"
+        }
+        .Ok((ep.scheme, host, path))
+    }
+}
+
+// ---------- signed request builders ----------
+
+fn build_signed(
+    config: Config,
+    method: str,
+    key: str,
+    query_pairs: Vec<(str, str)>,
+    extra_headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    now_epoch: u64,
+) -> Result<Request, str> {
+    match validate_config(config) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    let (scheme, host, path) = match host_and_path(config, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let amz = amz_date(now_epoch)
+    let stamp = date_stamp(now_epoch)
+    let payload_hash = sha256_hex(body)
+    let headers = Vec.new<(str, str)>()
+    headers.push(("host", host.clone()))
+    headers.push(("x-amz-content-sha256", payload_hash.clone()))
+    headers.push(("x-amz-date", amz.clone()))
+    if !config.session_token.is_empty() {
+        headers.push(("x-amz-security-token", config.session_token.clone()))
+    }
+    for h in extra_headers {
+        if has_bad_header_chars(h.0) || has_bad_header_chars(h.1) {
+            return .Err("header contains CR/LF: ${h.0}")
+        }
+        headers.push(h.clone())
+    }
+    let query = canonical_query(query_pairs)
+    let (canonical, signed) = canonical_request(method, path, query, headers, payload_hash)
+    let scope = credential_scope(stamp, config.region_name, "s3")
+    let to_sign = string_to_sign(amz, scope, canonical)
+    let signature = sigv4_signature(config.secret_key, stamp, config.region_name, "s3", to_sign)
+    let authorization =
+        "AWS4-HMAC-SHA256 Credential=${config.access_key}/${scope}, SignedHeaders=${signed}, Signature=${signature}"
+    let out_headers = headers.clone()
+    out_headers.push(("authorization", authorization))
+    out_headers.push(("content-length", "${body.len()}"))
+    let url = if query.is_empty() {
+        "${scheme}://${host}${path}"
+    } else {
+        "${scheme}://${host}${path}?${query}"
+    }
+    .Ok(Request {
+        method: method.clone(),
+        url,
+        host,
+        path,
+        query,
+        headers: out_headers,
+        body: body.clone(),
+        payload_hash,
+        signature,
+        canonical_request: canonical,
+        string_to_sign: to_sign,
+    })
+}
+
+pub fn build_put(
+    config: Config,
+    key: str,
+    body: Vec<u8>,
+    options: PutOptions,
+    now_epoch: u64,
+) -> Result<Request, str> {
+    let checked = match validate_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let headers = Vec.new<(str, str)>()
+    if !options.content_type.is_empty() {
+        headers.push(("content-type", options.content_type.clone()))
+    }
+    if !options.cache_control.is_empty() {
+        headers.push(("cache-control", options.cache_control.clone()))
+    }
+    if !options.storage_class.is_empty() {
+        headers.push(("x-amz-storage-class", options.storage_class.clone()))
+    }
+    for meta in options.metadata {
+        let name = lower(trim(meta.0))
+        if name.is_empty() || name.contains(" ") || name.contains(":") {
+            return .Err("invalid metadata name: ${meta.0}")
+        }
+        headers.push(("x-amz-meta-${name}", meta.1.clone()))
+    }
+    build_signed(config, "PUT", full_key(config, checked), [], headers, body, now_epoch)
+}
+
+pub fn build_get(config: Config, key: str, now_epoch: u64) -> Result<Request, str> {
+    let checked = match validate_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    build_signed(config, "GET", full_key(config, checked), [], [], [], now_epoch)
+}
+
+// Ranged GET; start/end are inclusive byte offsets, end < 0 means open.
+pub fn build_get_range(
+    config: Config,
+    key: str,
+    start: u64,
+    end: i64,
+    now_epoch: u64,
+) -> Result<Request, str> {
+    let checked = match validate_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let range = if end < 0 { "bytes=${start}-" } else { "bytes=${start}-${end}" }
+    build_signed(
+        config, "GET", full_key(config, checked), [],
+        [("range", range)], [], now_epoch,
+    )
+}
+
+pub fn build_head(config: Config, key: str, now_epoch: u64) -> Result<Request, str> {
+    let checked = match validate_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    build_signed(config, "HEAD", full_key(config, checked), [], [], [], now_epoch)
+}
+
+pub fn build_delete(config: Config, key: str, now_epoch: u64) -> Result<Request, str> {
+    let checked = match validate_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    build_signed(config, "DELETE", full_key(config, checked), [], [], [], now_epoch)
+}
+
+// ListObjects V2. Empty prefix/delimiter/token fields are omitted;
+// max_keys 0 lets the server default apply.
+pub fn build_list(
+    config: Config,
+    prefix: str,
+    delimiter: str,
+    continuation_token: str,
+    max_keys: u64,
+    now_epoch: u64,
+) -> Result<Request, str> {
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("list-type", "2"))
+    let effective = full_key(config, prefix)
+    if !effective.is_empty() { pairs.push(("prefix", effective)) }
+    if !delimiter.is_empty() { pairs.push(("delimiter", delimiter.clone())) }
+    if !continuation_token.is_empty() {
+        pairs.push(("continuation-token", continuation_token.clone()))
+    }
+    if max_keys > 0 { pairs.push(("max-keys", "${max_keys}")) }
+    build_signed(config, "GET", "", pairs, [], [], now_epoch)
+}
+
+// ---------- presigned URLs ----------
+
+// Query-string SigV4 with UNSIGNED-PAYLOAD and host as the only signed
+// header. expires_seconds must be 1..604800 (seven days).
+pub fn presign(
+    config: Config,
+    method: str,
+    key: str,
+    expires_seconds: u64,
+    now_epoch: u64,
+) -> Result<str, str> {
+    match validate_config(config) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    let checked = match validate_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if expires_seconds == 0 || expires_seconds > 604800 {
+        return .Err("expires_seconds must be between 1 and 604800")
+    }
+    let upper_method = method.clone()
+    if upper_method != "GET" && upper_method != "PUT" &&
+       upper_method != "HEAD" && upper_method != "DELETE" {
+        return .Err("presign method must be GET, PUT, HEAD, or DELETE")
+    }
+    let (scheme, host, path) = match host_and_path(config, full_key(config, checked)) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let amz = amz_date(now_epoch)
+    let stamp = date_stamp(now_epoch)
+    let scope = credential_scope(stamp, config.region_name, "s3")
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("X-Amz-Algorithm", "AWS4-HMAC-SHA256"))
+    pairs.push(("X-Amz-Credential", "${config.access_key}/${scope}"))
+    pairs.push(("X-Amz-Date", amz.clone()))
+    pairs.push(("X-Amz-Expires", "${expires_seconds}"))
+    pairs.push(("X-Amz-SignedHeaders", "host"))
+    if !config.session_token.is_empty() {
+        pairs.push(("X-Amz-Security-Token", config.session_token.clone()))
+    }
+    let query = canonical_query(pairs)
+    let (canonical, _signed) = canonical_request(
+        upper_method, path, query, [("host", host.clone())], UNSIGNED_PAYLOAD,
+    )
+    let to_sign = string_to_sign(amz, scope, canonical)
+    let signature = sigv4_signature(config.secret_key, stamp, config.region_name, "s3", to_sign)
+    .Ok("${scheme}://${host}${path}?${query}&X-Amz-Signature=${signature}")
+}
+
+pub fn presign_get(
+    config: Config,
+    key: str,
+    expires_seconds: u64,
+    now_epoch: u64,
+) -> Result<str, str> {
+    presign(config, "GET", key, expires_seconds, now_epoch)
+}
+
+pub fn presign_put(
+    config: Config,
+    key: str,
+    expires_seconds: u64,
+    now_epoch: u64,
+) -> Result<str, str> {
+    presign(config, "PUT", key, expires_seconds, now_epoch)
+}
+
+// ---------- response parsing ----------
+
+pub fn xml_unescape(s: str) -> str {
+    let out = s.replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&apos;", "'")
+    out.replace("&amp;", "&")
+}
+
+fn xml_tag(block: str, tag: str) -> str {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let start = try block.find(open)
+    let from = match start {
+        .Ok(at) => at + open.len(),
+        .Err(_) => return "",
+    }
+    let rest = block[from..block.len()]
+    let end = try rest.find(close)
+    match end {
+        .Ok(at) => xml_unescape(rest[0..at].clone()),
+        .Err(_) => "",
+    }
+}
+
+fn parse_u64_or_zero(s: str) -> u64 {
+    let r: Option<u64> = try std.num.parse_u64(trim(s))
+    r ?? 0
+}
+
+// Parse a ListObjects V2 XML body. Unknown elements are ignored, so
+// provider extensions do not break listing.
+pub fn parse_list_xml(xml: str) -> ListResult {
+    let result = ListResult {}
+    let rest = xml.clone()
+    loop {
+        let start = try rest.find("<Contents>")
+        let at = match start {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        let tail = rest[at..rest.len()]
+        let end = try tail.find("</Contents>")
+        let block = match end {
+            .Ok(v) => tail[0..v].clone(),
+            .Err(_) => break,
+        }
+        result.objects.push(ObjectInfo {
+            key: xml_tag(block, "Key"),
+            size: parse_u64_or_zero(xml_tag(block, "Size")),
+            etag: xml_tag(block, "ETag"),
+            last_modified: xml_tag(block, "LastModified"),
+            storage_class: xml_tag(block, "StorageClass"),
+        })
+        let advance = at + block.len() + 11
+        if advance >= rest.len() { break }
+        rest = rest[advance..rest.len()].clone()
+    }
+    let rest2 = xml.clone()
+    loop {
+        let start = try rest2.find("<CommonPrefixes>")
+        let at = match start {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        let tail = rest2[at..rest2.len()]
+        let end = try tail.find("</CommonPrefixes>")
+        let block = match end {
+            .Ok(v) => tail[0..v].clone(),
+            .Err(_) => break,
+        }
+        result.common_prefixes.push(xml_tag(block, "Prefix"))
+        let advance = at + block.len() + 17
+        if advance >= rest2.len() { break }
+        rest2 = rest2[advance..rest2.len()].clone()
+    }
+    result.is_truncated = xml_tag(xml, "IsTruncated") == "true"
+    result.next_token = xml_tag(xml, "NextContinuationToken")
+    result
+}
+
+// "Code: Message" from an S3 error XML body, or "" when it is not one.
+pub fn parse_error_xml(xml: str) -> str {
+    let code = xml_tag(xml, "Code")
+    if code.is_empty() { return "" }
+    let message = xml_tag(xml, "Message")
+    if message.is_empty() { code } else { "${code}: ${message}" }
+}
+
+pub fn guess_content_type(key: str) -> str {
+    let k = lower(key)
+    if k.ends_with(".html") { "text/html" }
+    else if k.ends_with(".css") { "text/css" }
+    else if k.ends_with(".js") { "text/javascript" }
+    else if k.ends_with(".json") { "application/json" }
+    else if k.ends_with(".txt") || k.ends_with(".md") { "text/plain" }
+    else if k.ends_with(".png") { "image/png" }
+    else if k.ends_with(".jpg") || k.ends_with(".jpeg") { "image/jpeg" }
+    else if k.ends_with(".gif") { "image/gif" }
+    else if k.ends_with(".svg") { "image/svg+xml" }
+    else if k.ends_with(".webp") { "image/webp" }
+    else if k.ends_with(".pdf") { "application/pdf" }
+    else if k.ends_with(".zip") { "application/zip" }
+    else if k.ends_with(".mp4") { "video/mp4" }
+    else if k.ends_with(".mp3") { "audio/mpeg" }
+    else { "application/octet-stream" }
+}
+
+// ---------- local filesystem driver ----------
+
+// Same put/get/head/delete/list shape as the S3 builders, backed by a
+// root directory. Keys map to paths under root; "." and ".." segments
+// and backslashes are rejected so a key can never escape the root.
+pub struct LocalStore {
+    pub root: str = "",
+    pub prefix: str = "",
+}
+
+pub fn local_store(root: str) -> LocalStore {
+    LocalStore { root: root.clone() }
+}
+
+fn validate_local_key(key: str) -> Result<str, str> {
+    let checked = match validate_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if checked.contains("\\") { return .Err("key must not contain backslashes") }
+    for segment in checked.split("/") {
+        if segment == "." || segment == ".." {
+            return .Err("key must not contain . or .. segments")
+        }
+        if segment.is_empty() { return .Err("key must not contain empty segments") }
+    }
+    .Ok(checked)
+}
+
+pub fn LocalStore.path_for(store: LocalStore, key: str) -> Result<str, str> {
+    let checked = match validate_local_key(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let root = store.root.clone()
+    if root.is_empty() { return .Err("local root is empty") }
+    let clean_root = if root.ends_with("/") && root.len() > 1 {
+        root[0..root.len() - 1].clone()
+    } else {
+        root
+    }
+    let effective = if store.prefix.is_empty() {
+        checked
+    } else if store.prefix.ends_with("/") {
+        "${store.prefix}${checked}"
+    } else {
+        "${store.prefix}/${checked}"
+    }
+    .Ok("${clean_root}/${effective}")
+}
+
+pub fn LocalStore.put(
+    store: LocalStore,
+    key: str,
+    body: Vec<u8>,
+    options: PutOptions,
+) -> Result<ObjectInfo, str> needs { std.sys.Fs } {
+    let path = match store.path_for(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let parent = try std.path.parent(path)
+    match parent {
+        .Ok(dir) => {
+            match try std.sys.Fs.make_dir_all(dir) {
+                .Ok(_) => {}
+                .Err(_) => return .Err("cannot create directory for ${key}"),
+            }
+        }
+        .Err(_) => {}
+    }
+    match try std.sys.Fs.write(path, body) {
+        .Ok(_) => {}
+        .Err(_) => return .Err("cannot write ${key}"),
+    }
+    let ctype = if options.content_type.is_empty() ||
+                   options.content_type == "application/octet-stream" {
+        guess_content_type(key)
+    } else {
+        options.content_type.clone()
+    }
+    .Ok(ObjectInfo {
+        key: key.clone(),
+        size: body.len(),
+        etag: "\"${sha256_hex(body)}\"",
+        content_type: ctype,
+    })
+}
+
+pub fn LocalStore.get(store: LocalStore, key: str) -> Result<Vec<u8>, str>
+    needs { std.sys.Fs }
+{
+    let path = match store.path_for(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(_) => .Err("NoSuchKey: ${key}"),
+    }
+}
+
+pub fn LocalStore.head(store: LocalStore, key: str) -> Result<ObjectInfo, str>
+    needs { std.sys.Fs }
+{
+    let body = match store.get(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    .Ok(ObjectInfo {
+        key: key.clone(),
+        size: body.len(),
+        etag: "\"${sha256_hex(body)}\"",
+        content_type: guess_content_type(key),
+    })
+}
+
+pub fn LocalStore.exists(store: LocalStore, key: str) -> bool needs { std.sys.Fs } {
+    let path = match store.path_for(key) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+// Idempotent like S3 delete: returns whether an object was there.
+pub fn LocalStore.delete(store: LocalStore, key: str) -> Result<bool, str>
+    needs { std.sys.Fs }
+{
+    let path = match store.path_for(key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let there = store.exists(key)
+    if !there { return .Ok(false) }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("cannot delete ${key}"),
+    }
+}
+
+priv fn LocalStore.walk(
+    store: LocalStore,
+    dir: str,
+    rel: str,
+    mut out: Vec<ObjectInfo>,
+) needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for entry in entries {
+        let child_rel = if rel.is_empty() {
+            entry.name.clone()
+        } else {
+            "${rel}/${entry.name}"
+        }
+        let child_path = "${dir}/${entry.name}"
+        if entry.kind == .Dir {
+            store.walk(child_path, child_rel, mut out)
+        } else if entry.kind == .File {
+            let size = match try std.sys.Fs.stat(child_path) {
+                .Ok(st) => st.len,
+                .Err(_) => 0,
+            }
+            out.push(ObjectInfo {
+                key: child_rel.clone(),
+                size,
+                content_type: guess_content_type(child_rel),
+            })
+        }
+    }
+}
+
+// Sorted by key. With a delimiter, keys past the first delimiter
+// after the prefix collapse into common_prefixes, matching S3.
+pub fn LocalStore.list_objects(
+    store: LocalStore,
+    prefix: str,
+    delimiter: str,
+) -> Result<ListResult, str> needs { std.sys.Fs } {
+    let root = store.root.clone()
+    if root.is_empty() { return .Err("local root is empty") }
+    let clean_root = if root.ends_with("/") && root.len() > 1 {
+        root[0..root.len() - 1].clone()
+    } else {
+        root
+    }
+    let base = if store.prefix.is_empty() {
+        clean_root.clone()
+    } else {
+        "${clean_root}/${store.prefix}"
+    }
+    let all = Vec.new<ObjectInfo>()
+    store.walk(base, "", mut all)
+    // Insertion sort by key (listings are small; walk order is
+    // already per-directory sorted).
+    let i: u64 = 1
+    loop {
+        if i >= all.len() { break }
+        let item = all[i].clone()
+        let j = i
+        loop {
+            if j == 0 || all[j - 1].key <= item.key { break }
+            all[j] = all[j - 1].clone()
+            j = j - 1
+        }
+        all[j] = item
+        i = i + 1
+    }
+    let result = ListResult {}
+    for obj in all {
+        if !prefix.is_empty() && !obj.key.starts_with(prefix) { continue }
+        if delimiter.is_empty() {
+            result.objects.push(obj.clone())
+        } else {
+            let tail = obj.key[prefix.len()..obj.key.len()]
+            let at = try tail.find(delimiter)
+            match at {
+                .Ok(pos) => {
+                    let common = obj.key[0..prefix.len() + pos + delimiter.len()].clone()
+                    if !result.common_prefixes.contains(common) {
+                        result.common_prefixes.push(common)
+                    }
+                }
+                .Err(_) => result.objects.push(obj.clone()),
+            }
+        }
+    }
+    .Ok(result)
+}
