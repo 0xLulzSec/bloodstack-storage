@@ -144,9 +144,7 @@ documents included) — is downgraded to
 `application/octet-stream` with an attachment disposition unless
 `PutOptions.allow_active_content` is set, so user uploads cannot
 become stored XSS on the serving origin. An explicit safe
-content type is preserved unless the key itself carries an
-active extension (literal or foldable spelling); an unspecified
-one is guessed
+content type is always preserved; an unspecified one is guessed
 safely. `presign_get_download` applies the same forcing on the
 read side.
 
@@ -156,9 +154,8 @@ its lifetime is capped at one hour; a presigned DELETE is a
 destructive bearer capability and gets the same cap. For user uploads use
 `presign_put_limited` (signed content-length/content-type, up to
 24 hours) or `presign_post_upload` (signed policy with a
-content-length range); every presigned PUT flow refuses an
-active-content extension on the key, and the bounded flows also
-refuse active types and sizes above `max_object_bytes`. Even bounded URLs can be replayed within
+content-length range); both refuse active types and sizes above
+`max_object_bytes`. Even bounded URLs can be replayed within
 their window and there is no per-URL revocation: use a
 server-generated one-time key, short expiry, narrowly scoped
 temporary credentials, and verify size/type/checksum before
@@ -232,10 +229,7 @@ name), and Unicode lookalikes that fold to dots or separators.
 A literal percent key stays legal (`100%25`, `a%20b`), as do
 ordinary plus/ampersand names (`my+file-name.txt`,
 `fish&chips.txt`), and a
-list-prefix filter may still end in a dot or space in its final
-segment, literal or encoded (`file.`, `file%2e`); a non-final
-trailing-dot segment (`a./b`, `a%2e/b`) is refused in both
-spellings, as is an all-dots segment (`...`, `..%2e`).
+list-prefix filter may still end in a dot (`file.`).
 
 ```blood
 let store = bloodstack_storage.local_store("data")
@@ -279,9 +273,19 @@ aliases of the reserved names (`.BLOODSTACK-QUOTA` cannot
 address the sentinel on a case-insensitive filesystem). Set `page_token_secret` (at least
 16 characters) to make continuation tokens HMAC-signed and bound to their
 prefix/delimiter, so forged or cross-prefix tokens are refused
-instead of silently skipping entries. Head takes its size from stat; the content type
-reported by head/list is the safe guess, so stored HTML/SVG
-never reports as an active type.
+instead of silently skipping entries. Put options are persisted
+in a reserved `.bloodstack-meta-*` sidecar next to the object
+(content type, cache control, storage class, disposition, user
+metadata, size, etag), so head/list report what put stored --
+head is a stat plus that small bounded sidecar read, never a
+whole-body read+hash -- and an explicit type is preserved
+(active types still downgraded unless explicitly allowed).
+Local segments must fit 255 bytes, must not contain `:`
+(NTFS alternate data streams) or be Windows reserved device
+names (`CON`, `NUL`, `COM1`, ...), and a key/prefix differing
+from an existing sibling only by case is refused, so tenant
+boundaries hold on case-folding filesystems too. Listing
+prunes subtrees outside the requested prefix.
 
 ## Limits
 
@@ -293,10 +297,10 @@ never reports as an active type.
   per-URL; the bounded PUT/POST variants above are the upload
   path for untrusted holders. Replay within the expiry window
   can still overwrite the same key, hence the one-time-key rule.
-- The local driver stores no metadata sidecar: content type is
-  guessed (safely) from the key on head/list, metadata/cache
-  options are validated but not persisted, and etags are SHA-256
-  based rather than MD5 based.
+- Local etags are SHA-256 based rather than MD5 based. A
+  foreign object placed in the root without a sidecar (or whose
+  size no longer matches its sidecar) falls back to a bounded
+  read+hash on head and a safe extension guess for its type.
 - Local quota is locked against concurrent writers using this
   driver; writers that bypass it are not bound, and a
   quota-checked put fails closed if the store already exceeds
@@ -314,7 +318,7 @@ never reports as an active type.
 
 ```bash
 blood check
-blood test    # 57 tests, including published SigV4 vectors
+blood test    # 61 tests, including published SigV4 vectors
 cd examples && blood run     # example: signed requests, presigned URL, local driver
 ```
 
