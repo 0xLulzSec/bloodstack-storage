@@ -3,7 +3,40 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## Unreleased
+## [Unreleased]
+
+- Real S3 client and multipart upload (honest-limit lane): signed
+  multipart builders/parsers (create/part/complete/abort, bounded
+  XML, HTTP-200 `<Error>` complete is a failure), a TCP/TLS
+  HTTP/1.1 client (`client_put/get/head/delete/list`,
+  `client_upload_multipart` with best-effort abort on failure),
+  and SSRF-canonical fail-closed dialing (canonical endpoint
+  authority only, every resolved address global unicast or an
+  explicit uniform private opt-in, mixed answers refused,
+  metadata/link-local always refused, connection pinned to a
+  validated address, redirects refused). `scripts/mock-s3-test.sh`
+  proves it against a loopback mock that verifies SigV4
+  independently. Package caps are now `[.Fs, .Net, .Random]` with
+  Blood `tls`/`tls.io`/`tls.awslc` dependencies and a
+  `package.lock`. Main (0.1.1 / Blood 0.0.29) integrated into
+  `hardening/qc-pass` keeping the pinned CI checkout. Eight tests
+  added (69 total).
+- Integration repair (ERR-20270101-002): the merge of main into
+  `hardening/qc-pass` had dropped five main tests and the stricter
+  validation behind them (deep percent/foldable-UTF-8/ignorable
+  traversal refusal, active-extension refusal in every presigned
+  upload flow plus direct-put downgrade, presign expiry-instant
+  bound, download-filename device/ADS rules, numeric-final-label
+  hostname refusal at any magnitude, list-prefix trailing
+  dot/space final-segment rule, local Windows device/ADS names
+  in disguised spellings, planted unaddressable names unlisted,
+  delete of a hard link reporting absent). The five tests are
+  restored verbatim from main and the validation is grafted back
+  without losing the branch work (S3 SigV4 client/multipart,
+  sidecar metadata, canonical-field injection guards); 74 tests
+  total. `SECURITY.md` private contact is now
+  anonymous@rebirth666.com.
+
 
 - Differential residual round: modified UTF-7 (`&AC4ALgAv-`,
   `&,w8-`), legacy/uppercase `&amp` entity layering
@@ -156,6 +189,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
 
 ## [0.1.0] - 2026-12-31
 

@@ -3,8 +3,139 @@ namespace bloodstack_storage
 // Example: sign S3-compatible requests and a presigned URL with fixed
 // example credentials and a fixed clock, then run the same operations
 // against the local filesystem driver under MemFs.
+//
+// With BLOODSTACK_STORAGE_MOCK_ENDPOINT set (see
+// scripts/mock-s3-test.sh) it instead runs the real client against
+// that endpoint: put, get, multipart upload, get, head, list,
+// delete, and a get that must 404. The mock verifies every SigV4
+// signature independently.
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn mock_env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+fn mock_fail(message: str) needs { std.sys.Stdio, std.os.Libc } {
+    let _ = try { std.sys.Stdio.write_out("FAIL ${message}\n")? } catch {
+        _ => {}
+    }
+    std.os.exit(1)
+}
+
+fn mock_client(endpoint: str)
+    needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError }
+{
+    let config = Config {
+        endpoint: endpoint.clone(),
+        region_name: "us-east-1",
+        bucket: mock_env("BLOODSTACK_STORAGE_MOCK_BUCKET", "photos"),
+        access_key: mock_env(
+            "BLOODSTACK_STORAGE_MOCK_ACCESS", "AKIAIOSFODNN7EXAMPLE",
+        ),
+        secret_key: mock_env(
+            "BLOODSTACK_STORAGE_MOCK_SECRET",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        ),
+        path_style: true,
+    }
+    let options = ClientOptions {
+        allow_private_endpoint: true,
+        allow_small_parts: true,
+        timeout_ms: 10000,
+        tls_root_pem: mock_env("BLOODSTACK_STORAGE_MOCK_TLS_ROOT", ""),
+    }
+    let small = bytes_of("hello mock s3")
+    match client_put(
+        config, "cats/miso.txt", small,
+        PutOptions { content_type: "text/plain" }, options, 0,
+    ) {
+        .Ok(_) => std.sys.Stdio.write_out("PASS put\n")?,
+        .Err(m) => mock_fail("put: ${m}"),
+    }
+    match client_get(config, "cats/miso.txt", options, 0) {
+        .Ok(resp) => {
+            if sha256_hex(resp.body) != sha256_hex(small) {
+                mock_fail("get body mismatch")
+            }
+            std.sys.Stdio.write_out("PASS get\n")?
+        }
+        .Err(m) => mock_fail("get: ${m}"),
+    }
+    // 2500 bytes in 1024-byte parts: three parts, last one short.
+    let big = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 2500 { break }
+        big.push((65 + (i % 26)).to_u8())
+        i = i + 1
+    }
+    match client_upload_multipart(
+        config, "cats/big.bin", big,
+        PutOptions { content_type: "application/octet-stream" },
+        1024, options, 0,
+    ) {
+        .Ok(_) => std.sys.Stdio.write_out("PASS multipart\n")?,
+        .Err(m) => mock_fail("multipart: ${m}"),
+    }
+    match client_get(config, "cats/big.bin", options, 0) {
+        .Ok(resp) => {
+            if sha256_hex(resp.body) != sha256_hex(big) {
+                mock_fail("multipart get body mismatch")
+            }
+            std.sys.Stdio.write_out("PASS multipart-get\n")?
+        }
+        .Err(m) => mock_fail("multipart get: ${m}"),
+    }
+    match client_head(config, "cats/big.bin", options, 0) {
+        .Ok(resp) => {
+            if resp.header("content-length") != "2500" {
+                mock_fail("head content-length mismatch")
+            }
+            std.sys.Stdio.write_out("PASS head\n")?
+        }
+        .Err(m) => mock_fail("head: ${m}"),
+    }
+    match client_list(config, "cats/", "", options, 0) {
+        .Ok(listing) => {
+            let found: u64 = 0
+            for obj in listing.objects {
+                if obj.key == "cats/big.bin" { found = found + 1 }
+                if obj.key == "cats/miso.txt" { found = found + 1 }
+            }
+            if found != 2 { mock_fail("list missing objects") }
+            std.sys.Stdio.write_out("PASS list\n")?
+        }
+        .Err(m) => mock_fail("list: ${m}"),
+    }
+    match client_delete(config, "cats/big.bin", options, 0) {
+        .Ok(_) => std.sys.Stdio.write_out("PASS delete\n")?,
+        .Err(m) => mock_fail("delete: ${m}"),
+    }
+    match client_get(config, "cats/big.bin", options, 0) {
+        .Ok(_) => mock_fail("get after delete unexpectedly succeeded"),
+        .Err(m) => std.sys.Stdio.write_out(
+            "PASS get-after-delete-404 (${m})\n",
+        )?,
+    }
+    std.sys.Stdio.write_out("MOCK CLIENT OK\n")?
+}
+
+fn main_inner()
+    needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError }
+{
+    match std.sys.Env.var("BLOODSTACK_STORAGE_MOCK_ENDPOINT") {
+        .Some(endpoint) => {
+            if !endpoint.is_empty() {
+                mock_client(endpoint)?
+                return
+            }
+        }
+        .None => {}
+    }
     let config = Config {
         endpoint: "https://s3.example.com",
         region_name: "us-east-1",
@@ -52,5 +183,11 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             .Ok(bytes) => std.sys.Stdio.write_out("local get: ${bytes.len()} bytes\n")?,
             .Err(m) => std.sys.Stdio.write_out("local get error: ${m}\n")?,
         }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        main_inner()?
     }
 }

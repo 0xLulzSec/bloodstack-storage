@@ -1,13 +1,13 @@
 # Security Policy
 
-`bloodstack-storage` (`bloodstack_storage`) — S3-compatible object storage in pure Blood: SigV4 signing, presigned URLs, signed request builders, and a local filesystem driver.
+`bloodstack-storage` (`bloodstack_storage`) — S3-compatible object storage in pure Blood: SigV4 signing, presigned URLs, signed request builders, a real S3 client with multipart upload, and a local filesystem driver.
 
 This package follows the
 [Bloodstack umbrella security policy](https://github.com/0xLulzSec/bloodstack/blob/main/SECURITY.md).
 Where this file is stricter, this file wins for this package.
 
 Blood is early pre-alpha, and this package inherits that reality.
-Nothing here is audited or certified. Its SigV4 signing relies on Blood's unaudited upstream cryptography, and it builds ready-to-send requests without owning transport: the caller sends them, so TLS with certificate verification, endpoint choice, and credential storage are the caller's. A presigned URL is a bearer credential until it expires — keep lifetimes short and never put real access keys, secret keys, or presigned URLs in a report, a log, or a test fixture.
+Nothing here is audited or certified. Its SigV4 signing relies on Blood's unaudited upstream cryptography. The built-in client owns transport for the requests it sends: TLS with certificate verification (system roots or a pinned PEM, no no-verify mode), SSRF-canonical fail-closed endpoint dialing, and redirect refusal are the package's; endpoint choice, the `allow_private_endpoint` opt-in for a local/private S3, and credential storage remain the caller's. Builder-only callers own their transport entirely. A presigned URL is a bearer credential until it expires — keep lifetimes short and never put real access keys, secret keys, or presigned URLs in a report, a log, or a test fixture.
 Do not treat a green test or lint result from this package as a
 security audit of your own code.
 
@@ -19,11 +19,7 @@ Report it privately. If this repository's GitHub private
 vulnerability reporting form is enabled (Security tab → Report a
 vulnerability), use it. Otherwise use the private contact below.
 
-> Private security contact: **TODO(owner)** — placeholder. The
-> owner must replace this line with a monitored private contact
-> route before the first public release; until then no private
-> contact route is claimed to exist, and that gap is a release
-> blocker, not a reason to disclose publicly.
+> Private security contact: **anonymous@rebirth666.com**
 
 A useful report includes:
 
@@ -73,7 +69,7 @@ Targets for an independently maintained project, not an SLA:
 
 ## Declared surface
 
-- Capabilities (`caps`): none (`caps: []`; tests use `test_caps: [.Fs, .Env]`)
+- Capabilities (`caps`): `[.Fs, .Net, .Random]` (tests use `test_caps: [.Clock, .Env, .Fs, .Net]`); Blood `tls`/`tls.io`/`tls.awslc` dependencies are pinned in `package.lock`
 - FFI / native bridges: none
 - Dependencies: none (`deps: []`)
 - External services / data leaving the machine: none of its own — the caller sends the signed requests to the S3-compatible endpoint the caller configures, and the local filesystem driver works under roots the caller chooses

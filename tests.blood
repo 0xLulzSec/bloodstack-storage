@@ -2058,3 +2058,306 @@ test "audit rumi p2: canonical scope and signed headers injection" {
     assert signed == "host"
     assert !block.contains("x-test")
 }
+
+// Restored from main (ERR-20270101-002): tests dropped in merge 94d269a.
+
+test "deep percent foldable utf8 and ignorable traversal refused" {
+    // Differential residual round: percent layers past the
+    // old fixed depth of eight, percent-encoded foldable
+    // Unicode (the literal/entity/UTF-7 forms were already
+    // refused), obsolete 5/6-byte and otherwise invalid
+    // UTF-8 escapes, C1/bidi/line-separator controls in
+    // every layer, ignorable-padded dot segments, encoded
+    // colon (ADS), and percent-encoded sentinel aliases.
+    for bad in [
+        "..%25252525252525252Fsecret",
+        "..%25252525252525252525252Fsecret",
+        "%EF%BC%8Fsecret", "%EF%BC%BCsecret", "%EF%B9%A8secret",
+        "%E2%88%95secret", "%EF%BC%8E%EF%BC%8E/secret",
+        "%E2%80%A5/secret", "..%EF%BC%9B/secret",
+        "%EF%BC%852e2e2fsecret",
+        "%F8%88%80%80%AE%F8%88%80%80%AE%F8%88%80%80%AFsecret",
+        "%FC%84%80%80%80%AE/secret", "%F8%88%80%80%80.txt",
+        "%FF.txt", "%80.txt", "%C3%28.txt", "%ED%A0%AE.txt",
+        "..\u{200b}/secret", "..\u{200c}/secret",
+        ".\u{200b}./secret", "..\u{fe0f}/secret",
+        "..\u{ad}/secret", "a\u{2028}b.txt", "a\u{85}b.txt",
+        "a\u{9b}b.txt", "a\u{202e}b.txt",
+        "..%E2%80%8B/secret", "%C2%85.txt", "%C2%9B.txt",
+        "..&#8203;/secret", "&#133;.txt", "+AIU-.txt",
+        "file.txt&colon;ads", "file.txt&#58;ads",
+        "file.txt%3aads",
+    ] {
+        assert validate_key(bad) is .Err(_)
+        assert build_get(aws_config(), bad, 0) is .Err(_)
+        assert presign_get(aws_config(), bad, 60, 0) is .Err(_)
+    }
+    assert build_list(
+        aws_config(), "..%25252525252525252F", "", "", 0, 0,
+    ) is .Err(_)
+    assert build_list(aws_config(), "%EF%BC%8F", "", "", 0, 0) is .Err(_)
+    assert build_list(
+        aws_config(), "..\u{200b}/", "", "", 0, 0,
+    ) is .Err(_)
+    provide { std.sys.MemFs } {
+        let store = LocalStore {
+            root: "data", max_total_bytes: 1000, max_objects: 10,
+        }
+        assert store.put("keep.txt", bytes_of("keep"), PutOptions {}) is .Ok(_)
+        for bad in [
+            "%2ebloodstack-quota", ".bloodstack%2dquota",
+            "%2Ebloodstack%2Dtmp-x",
+            "%EF%BC%8Ebloodstack-quota",
+            ".bloodstack%E2%80%8B-quota",
+            ".\u{ff42}loodstack-quota",
+            "..\u{200b}/secret", "%EF%BC%8Fsecret",
+        ] {
+            assert store.put(bad, bytes_of("x"), PutOptions {}) is .Err(_)
+            assert store.get(bad) is .Err(_)
+            assert store.delete(bad) is .Err(_)
+            assert !store.exists(bad)
+        }
+        let prefixed = LocalStore {
+            root: "data", prefix: "%2ebloodstack-tenant",
+            max_total_bytes: 1000,
+        }
+        assert prefixed.put("a.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        assert body_is(store, "keep.txt", "keep")
+    }
+    // Legitimate forms stay legal: a percent-encoded
+    // ordinary letter, an emoji ZWJ sequence, and the
+    // literal colon/plus/ampersand names.
+    assert validate_key("caf%C3%A9.txt") is .Ok(_)
+    assert validate_key("caf\u{e9}.txt") is .Ok(_)
+    assert validate_key("\u{1f468}\u{200d}\u{1f469}.txt") is .Ok(_)
+    assert validate_key("a:b.txt") is .Ok(_)
+    assert validate_key("bloodstack-quota.txt") is .Ok(_)
+}
+
+test "presign active extension filename expiry and numeric tld refused" {
+    // Bounded upload flows refuse an active extension even
+    // with a benign declared type, in literal, encoded,
+    // fullwidth-dot, and semicolon-head forms; the expiry
+    // instant must stay in range; download filenames must
+    // be safe to write on the receiving OS; and a numeric
+    // final hostname label is not a hostname.
+    for bad_key in [
+        "x.html", "x.HTML", "x%2ehtml", "x\u{ff0e}html",
+        "x.html;.png", "x.svg", "x.js", "x.xml",
+    ] {
+        assert presign_put_limited(
+            aws_config(), bad_key, 60, 0, "image/png", 3,
+        ) is .Err(_)
+        assert presign_post_upload(
+            aws_config(), bad_key, 60, 0, 0, 100, "image/png",
+        ) is .Err(_)
+    }
+    assert presign_put_limited(
+        aws_config(), "x.png", 60, 0, "image/png", 3,
+    ) is .Ok(_)
+    assert presign_post_upload(
+        aws_config(), "x.png", 60, 0, 0, 100, "image/png",
+    ) is .Ok(_)
+    assert presign_get(aws_config(), "a.txt", 604800, 4102444800) is .Err(_)
+    assert presign_get(aws_config(), "a.txt", 1, 4102444799) is .Ok(_)
+    for bad_name in ["..", ".", "CON", "nul.txt", "COM1", "a:b.txt", "x."] {
+        assert presign_get_download(
+            aws_config(), "a.txt", 60, 0, bad_name,
+        ) is .Err(_)
+    }
+    assert presign_get_download(
+        aws_config(), "a.txt", 60, 0, "report.pdf",
+    ) is .Ok(_)
+    for bad_host in [
+        "https://example.123", "https://example.0x7f",
+        "https://999.999.999.999", "https://1.2.3.4.5",
+    ] {
+        let config = aws_config()
+        config.endpoint = bad_host.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+        config.path_style = true
+        assert build_get(config, "a.txt", 0) is .Err(_)
+    }
+    let numeric = aws_config()
+    numeric.endpoint = "https://127.0.1"
+    numeric.path_style = true
+    assert build_get(numeric, "a.txt", 0) is .Ok(_)
+    let named = aws_config()
+    named.endpoint = "https://s3.example.com"
+    assert build_get(named, "a.txt", 0) is .Ok(_)
+}
+
+test "differential numeric tld magnitude presign put active list trailing dot" {
+    // A numeric final hostname label is refused at any
+    // magnitude, not only inside the inet_aton value range;
+    // a well-formed numeric IP and a named host stay legal.
+    for bad_host in [
+        "https://example.9999999999", "https://example.12345678901",
+        "https://example.0x123456789", "https://example.4294967296",
+        "https://99999999999", "https://1.2.3.9999999999",
+        "https://example.0x",
+    ] {
+        let config = aws_config()
+        config.endpoint = bad_host.clone()
+        assert build_get(config, "a.txt", 0) is .Err(_)
+        config.path_style = true
+        assert build_get(config, "a.txt", 0) is .Err(_)
+    }
+    // Unbounded presigned PUT refuses an active extension
+    // exactly as the bounded flows do, including foldable
+    // dot/letter and ignorable-padded spellings; a presigned
+    // GET of the same key and a benign PUT stay legal.
+    for bad_key in [
+        "x.html", "x.svg", "x\u{2024}html", "x\u{2025}html",
+        "x\u{ff0e}\u{ff48}tml", "x.html\u{200b}",
+        "x.ht\u{200b}ml", "x.html\u{feff}", "x.html\u{a0}",
+    ] {
+        assert presign_put(aws_config(), bad_key.clone(), 60, 0) is .Err(_)
+        assert presign(aws_config(), "PUT", bad_key.clone(), 60, 0) is .Err(_)
+        assert presign_put_limited(
+            aws_config(), bad_key.clone(), 60, 0, "image/png", 3,
+        ) is .Err(_)
+        assert presign_post_upload(
+            aws_config(), bad_key.clone(), 60, 0, 0, 100, "image/png",
+        ) is .Err(_)
+    }
+    assert presign_put(aws_config(), "x.png", 60, 0) is .Ok(_)
+    // A direct put under an active extension is downgraded
+    // even with a benign declared type and body.
+    let downgraded = ok_req(build_put(
+        aws_config(), "x\u{2024}html", bytes_of("hi"),
+        PutOptions { content_type: "image/png" }, 0,
+    ))
+    assert header(downgraded, "content-type") ==
+        "application/octet-stream"
+    assert header(downgraded, "content-disposition") == "attachment"
+    assert presign_get(aws_config(), "x.html", 60, 0) is .Ok(_)
+    // A list-prefix filter may end in a trailing dot or
+    // space in its final segment, literal or encoded; a
+    // non-final trailing-dot segment and a decoded dot
+    // segment are refused in both spellings.
+    for good_prefix in [
+        "file.", "file ", "file%2e", "file%20", "file%252e",
+        "a/file.", "a/file%2e",
+    ] {
+        assert build_list(
+            aws_config(), good_prefix.clone(), "", "", 0, 0,
+        ) is .Ok(_)
+    }
+    for bad_prefix in [
+        "a./b", "a%2e/b", "a /b", "a%20/b", "file./",
+        "..%2e", "%2e%2e", "..%20", "a/../b",
+    ] {
+        assert build_list(
+            aws_config(), bad_prefix.clone(), "", "", 0, 0,
+        ) is .Err(_)
+    }
+    assert validate_key("file%2e") is .Err(_)
+    assert validate_key("file.") is .Err(_)
+}
+
+test "local put overwrite and delete identity regression" {
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        let _ = store.put("a/b.txt", bytes_of("one"), PutOptions {})
+        let _ = store.put("a/b.txt", bytes_of("two-two"), PutOptions {})
+        assert body_is(store, "a/b.txt", "two-two")
+        match store.delete("a/b.txt") {
+            .Ok(was) => assert was,
+            .Err(_) => assert false,
+        }
+        assert !store.exists("a/b.txt")
+        match store.delete("a/b.txt") {
+            .Ok(was) => assert !was,
+            .Err(_) => assert false,
+        }
+        let _ = store.put("top.txt", bytes_of("top"), PutOptions {})
+        match store.delete("top.txt") {
+            .Ok(was) => assert was,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "local device ads names unlisted and delete non-object refused" {
+    provide { std.sys.MemFs } {
+        let store = local_store("data")
+        // Windows device stems and NTFS-invalid/ADS characters
+        // are refused as local keys in plain and disguised
+        // spellings, exactly as the download filename check
+        // refuses them: "NUL" would discard the body, "a:b"
+        // would write an alternate data stream listings and
+        // quota never see.
+        for bad in ["CON", "nul.txt", "a/COM1", "LPT9.log", "aux",
+                    "PRN", "CONIN$", "conout$.txt", "com\u{b9}.txt",
+                    "\u{ff23}\u{ff2f}\u{ff2e}", "C\u{200b}ON",
+                    "%43ON", "con%2etxt", "a:b.txt", "x<y", "x>y",
+                    "x|y", "x?y", "x*y", "x\"y", "x%3ay"] {
+            assert store.put(bad, bytes_of("x"), PutOptions {}) is .Err(_)
+            assert store.get(bad) is .Err(_)
+            assert store.head(bad) is .Err(_)
+            assert !store.exists(bad)
+            assert store.delete(bad) is .Err(_)
+            assert store.path_for(bad) is .Err(_)
+        }
+        let prefixed = LocalStore { root: "data", prefix: "CON" }
+        assert prefixed.put("a.txt", bytes_of("x"), PutOptions {}) is .Err(_)
+        // Near misses stay ordinary objects.
+        for good in ["console.txt", "com10.txt", "com0.txt",
+                     "auxiliary", "nul-file.txt"] {
+            assert store.put(good, bytes_of("x"), PutOptions {}) is .Ok(_)
+        }
+        // Planted names no key can address (bidi, device, ADS)
+        // are neither listed nor counted: listing shows only
+        // the five objects put above.
+        for planted in ["a\u{202e}txt", "CON", "a:b.txt", "nul.txt"] {
+            match try std.sys.Fs.open("data/${planted}", .CreateNew) {
+                .Ok(fd) => {
+                    let _ = try std.sys.Fs.write_all(
+                        fd, bytes_of("planted"),
+                    )
+                    let _ = try std.sys.Fs.close(fd)
+                }
+                .Err(_) => assert false,
+            }
+        }
+        match store.list_objects("", "") {
+            .Ok(listing) => assert listing.objects.len() == 5,
+            .Err(_) => assert false,
+        }
+        // Delete reports absent for non-objects and removes
+        // nothing: an empty directory left by a deleted
+        // object, and a hard link naming another object.
+        let _ = store.put("dir/file.txt", bytes_of("x"), PutOptions {})
+        match store.delete("dir/file.txt") {
+            .Ok(was) => assert was,
+            .Err(_) => assert false,
+        }
+        assert store.delete("dir") is .Err(_)
+        match try std.sys.Fs.stat("data/dir") {
+            .Ok(st) => assert st.kind == .Dir,
+            .Err(_) => assert false,
+        }
+        match try std.sys.Fs.link_os(
+            std.path.OsPath.from_str("data/console.txt"),
+            std.path.OsPath.from_str("data/linked.txt"),
+        ) {
+            .Ok(_) => {}
+            .Err(_) => assert false,
+        }
+        match store.delete("linked.txt") {
+            .Ok(was) => assert !was,
+            .Err(_) => assert false,
+        }
+        match try std.sys.Fs.stat("data/linked.txt") {
+            .Ok(st) => assert st.kind == .File,
+            .Err(_) => assert false,
+        }
+        // The download filename check shares the device class.
+        for bad_name in ["CONIN$", "com\u{b9}.txt", "C\u{200b}ON"] {
+            assert presign_get_download(
+                aws_config(), "a.txt", 60, 0, bad_name,
+            ) is .Err(_)
+        }
+    }
+}

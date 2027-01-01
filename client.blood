@@ -1,0 +1,1988 @@
+namespace bloodstack_storage
+
+// Real S3 client transport, multipart upload, and SSRF-canonical
+// endpoint validation.
+//
+// The builders in storage.blood stay pure. This file adds:
+//   - signed multipart builders (create / upload-part / complete /
+//     abort) and bounded parsers for their XML replies;
+//   - a real HTTP/1.1 client over TCP, with TLS (system roots or a
+//     pinned PEM file) for https endpoints, that sends a signed
+//     Request and parses the reply strictly (no redirects, no
+//     header smuggling shapes, bounded headers/body, total
+//     deadline);
+//   - SSRF-canonical fail-closed dialing: the endpoint authority
+//     must already be in canonical form (lowercase hostname, no
+//     trailing dot, canonical dotted-quad / IPv6 literal, canonical
+//     port), DNS is resolved once, EVERY resolved address must be
+//     global unicast (or, only with the explicit
+//     allow_private_endpoint opt-in, uniformly non-global and
+//     never link-local/metadata), and the connection is pinned to
+//     a validated address while Host/TLS SNI keep the canonical
+//     name. A hostname that resolves to a mix of global and
+//     non-global addresses is refused in both modes, so a
+//     rebinding answer cannot smuggle a private target past the
+//     check, and there is no second resolution to race.
+
+pub const MAX_MULTIPART_PARTS: u64 = 10000
+pub const MIN_MULTIPART_PART_BYTES: u64 = 5242880
+pub const MAX_MULTIPART_PART_BYTES: u64 = 5368709120
+pub const MAX_CLIENT_HEADER_BYTES: u64 = 65536
+pub const MAX_CLIENT_HEADERS: u64 = 100
+
+pub struct ClientOptions {
+    // Explicit opt-in for a non-global endpoint (loopback MinIO,
+    // private-LAN S3). Without it every resolved address must be
+    // global unicast. Link-local and cloud-metadata addresses are
+    // refused even with it.
+    pub allow_private_endpoint: bool = false,
+    // PEM file with TLS roots to pin instead of the system store.
+    // "" uses the system roots. There is no insecure/no-verify
+    // mode.
+    pub tls_root_pem: str = "",
+    // Total deadline per request (connect + TLS + write + read).
+    pub timeout_ms: u64 = 30000,
+    // Hard cap on a response body held in memory.
+    pub max_response_bytes: u64 = 104857600,
+    // S3 requires every part except the last to be at least
+    // 5 MiB. Small parts are refused unless this is set, which
+    // exists for local mock servers in tests.
+    pub allow_small_parts: bool = false,
+}
+
+pub struct ClientResponse {
+    pub status: u64 = 0,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+}
+
+pub struct MultipartPart {
+    pub part_number: u64 = 0,
+    pub etag: str = "",
+}
+
+pub fn ClientResponse.header(resp: ClientResponse, name: str) -> str {
+    let wanted = lower(name)
+    for h in resp.headers {
+        if h.0 == wanted { return h.1.clone() }
+    }
+    ""
+}
+
+// ---------- multipart builders ----------
+
+fn validate_upload_id(upload_id: str) -> Result<str, str> {
+    if upload_id.is_empty() || upload_id.len() > 1024 ||
+       !is_printable_ascii(upload_id, false) {
+        return .Err("upload_id is invalid")
+    }
+    // The id travels in the canonical query; characters that
+    // would let it break out of its query value in a downstream
+    // parser are refused even though canonical_query encodes.
+    let i: u64 = 0
+    loop {
+        if i >= upload_id.len() { break }
+        let b = upload_id.byte(i)
+        if b == 38 || b == 35 || b == 63 || b == 34 || b == 39 ||
+           b == 60 || b == 62 || b == 92 {
+            return .Err("upload_id is invalid")
+        }
+        i = i + 1
+    }
+    .Ok(upload_id.clone())
+}
+
+fn validate_etag(etag: str) -> Result<str, str> {
+    if etag.is_empty() || etag.len() > 1024 ||
+       !is_printable_ascii(etag, false) {
+        return .Err("etag is invalid")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= etag.len() { break }
+        let b = etag.byte(i)
+        if b == 60 || b == 62 || b == 38 || b == 92 {
+            return .Err("etag is invalid")
+        }
+        i = i + 1
+    }
+    .Ok(etag.clone())
+}
+
+fn multipart_put_headers(
+    key: str,
+    options: PutOptions,
+) -> Result<Vec<(str, str)>, str> {
+    let resolved = match resolve_put_options(key, [], options, 0) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let headers = Vec.new<(str, str)>()
+    headers.push(("content-type", resolved.content_type.clone()))
+    if !resolved.content_disposition.is_empty() {
+        headers.push((
+            "content-disposition", resolved.content_disposition.clone(),
+        ))
+    }
+    if !options.cache_control.is_empty() {
+        headers.push(("cache-control", options.cache_control.clone()))
+    }
+    if !options.storage_class.is_empty() {
+        headers.push(("x-amz-storage-class", options.storage_class.clone()))
+    }
+    for meta in options.metadata {
+        let name = lower(trim(meta.0))
+        headers.push(("x-amz-meta-${name}", meta.1.clone()))
+    }
+    .Ok(headers)
+}
+
+// POST ?uploads -- initiate a multipart upload. The put policy
+// gate applies to the declared type/metadata exactly as for a
+// single-part put; the body sniff runs in client_upload_multipart
+// (a builder-only caller must apply the same downgrade itself).
+pub fn build_create_multipart(
+    config: Config,
+    key: str,
+    options: PutOptions,
+    now_epoch: u64,
+) -> Result<Request, str> {
+    let full = match validated_full_key(config, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let headers = match multipart_put_headers(key, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    build_signed(
+        config, "POST", full, [("uploads", "")], headers, [], now_epoch,
+    )
+}
+
+// PUT ?partNumber=N&uploadId=ID -- one part. Part numbers are
+// 1..10000 and a part is at most 5 GiB; the 5 MiB minimum for
+// non-final parts is enforced by client_upload_multipart, which
+// knows which part is last.
+pub fn build_upload_part(
+    config: Config,
+    key: str,
+    upload_id: str,
+    part_number: u64,
+    body: Vec<u8>,
+    now_epoch: u64,
+) -> Result<Request, str> {
+    let full = match validated_full_key(config, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match validate_upload_id(upload_id) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    if part_number < 1 || part_number > MAX_MULTIPART_PARTS {
+        return .Err("part_number must be between 1 and 10000")
+    }
+    if body.len() > MAX_MULTIPART_PART_BYTES {
+        return .Err("part exceeds the 5 GiB S3 part maximum")
+    }
+    if config.max_object_bytes > 0 &&
+       body.len() > config.max_object_bytes {
+        return .Err("part exceeds max_object_bytes")
+    }
+    build_signed(
+        config, "PUT", full,
+        [("partNumber", "${part_number}"), ("uploadId", upload_id.clone())],
+        [], body, now_epoch,
+    )
+}
+
+fn xml_escape_text(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out.replace("'", "&apos;")
+}
+
+// POST ?uploadId=ID with the CompleteMultipartUpload XML body.
+// Parts must be non-empty, strictly increasing by part number
+// (S3 rejects an out-of-order list; a duplicate would silently
+// drop a part), and every etag must be a plain printable token.
+pub fn build_complete_multipart(
+    config: Config,
+    key: str,
+    upload_id: str,
+    parts: Vec<MultipartPart>,
+    now_epoch: u64,
+) -> Result<Request, str> {
+    let full = match validated_full_key(config, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match validate_upload_id(upload_id) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    if parts.is_empty() || parts.len() > MAX_MULTIPART_PARTS {
+        return .Err("multipart complete needs 1..10000 parts")
+    }
+    let previous: u64 = 0
+    let xml = "<CompleteMultipartUpload>"
+    for part in parts {
+        if part.part_number < 1 ||
+           part.part_number > MAX_MULTIPART_PARTS {
+            return .Err("part_number must be between 1 and 10000")
+        }
+        if part.part_number <= previous {
+            return .Err("multipart parts must be strictly increasing")
+        }
+        previous = part.part_number
+        match validate_etag(part.etag) {
+            .Ok(_) => {}
+            .Err(m) => return .Err(m),
+        }
+        xml = "${xml}<Part><PartNumber>${part.part_number}</PartNumber><ETag>${xml_escape_text(part.etag)}</ETag></Part>"
+    }
+    xml = "${xml}</CompleteMultipartUpload>"
+    build_signed(
+        config, "POST", full, [("uploadId", upload_id.clone())],
+        [("content-type", "application/xml")], bytes_of(xml), now_epoch,
+    )
+}
+
+// DELETE ?uploadId=ID -- abort, discarding uploaded parts.
+pub fn build_abort_multipart(
+    config: Config,
+    key: str,
+    upload_id: str,
+    now_epoch: u64,
+) -> Result<Request, str> {
+    let full = match validated_full_key(config, key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match validate_upload_id(upload_id) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    build_signed(
+        config, "DELETE", full, [("uploadId", upload_id.clone())],
+        [], [], now_epoch,
+    )
+}
+
+// UploadId from an InitiateMultipartUploadResult body. Bounded
+// like the list parser: DTD refused, duplicate or nested
+// UploadId refused, the id itself re-validated before it can be
+// signed into later requests.
+pub fn parse_create_multipart_xml(xml: str) -> Result<str, str> {
+    if xml.len() > 65536 {
+        return .Err("multipart create XML is too large")
+    }
+    let elements = match parse_xml_elements(xml) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let found = ""
+    let seen = false
+    for el in elements {
+        if el.name == "Error" {
+            let detail = parse_error_xml(xml)
+            if detail.is_empty() {
+                return .Err("multipart create returned an Error")
+            }
+            return .Err("multipart create returned an Error: ${detail}")
+        }
+        if el.name == "UploadId" {
+            if seen || el.has_children {
+                return .Err("multipart create XML has a duplicate UploadId")
+            }
+            seen = true
+            found = trim(el.text.clone())
+        }
+    }
+    if !seen { return .Err("multipart create XML has no UploadId") }
+    validate_upload_id(found)
+}
+
+// S3 can answer CompleteMultipartUpload with HTTP 200 and an
+// <Error> body. That is a failure, never a completed object.
+pub fn parse_complete_multipart_xml(xml: str) -> Result<bool, str> {
+    if xml.len() > 65536 {
+        return .Err("multipart complete XML is too large")
+    }
+    if xml.is_empty() { return .Ok(true) }
+    let elements = match parse_xml_elements(xml) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    for el in elements {
+        if el.name == "Error" {
+            let detail = parse_error_xml(xml)
+            if detail.is_empty() {
+                return .Err("multipart complete returned an Error")
+            }
+            return .Err("multipart complete returned an Error: ${detail}")
+        }
+    }
+    .Ok(true)
+}
+
+// ---------- SSRF-canonical endpoint validation ----------
+
+// Split an authority into (host without brackets, port or 0,
+// bracketed-ipv6). No validation of the host itself here.
+fn client_split_authority(
+    authority: str,
+) -> Result<(str, u64, bool), str> {
+    if authority.is_empty() || authority.len() > 259 {
+        return .Err("endpoint host is invalid")
+    }
+    if authority.starts_with("[") {
+        let close = try authority.find("]")
+        let at = match close {
+            .Ok(v) => v,
+            .Err(_) => return .Err("endpoint host is invalid"),
+        }
+        let host = authority[1..at].clone()
+        let rest = authority[at + 1..authority.len()].clone()
+        if rest.is_empty() { return .Ok((host, 0, true)) }
+        if !rest.starts_with(":") {
+            return .Err("endpoint host is invalid")
+        }
+        let port = match client_parse_port(
+            rest[1..rest.len()].clone(),
+        ) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        return .Ok((host, port, true))
+    }
+    let colon = try authority.find(":")
+    match colon {
+        .Ok(at) => {
+            let host = authority[0..at].clone()
+            let port = match client_parse_port(
+                authority[at + 1..authority.len()].clone(),
+            ) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            .Ok((host, port, false))
+        }
+        .Err(_) => .Ok((authority.clone(), 0, false)),
+    }
+}
+
+// A canonical port: digits, no leading zero, 1..65535. "0443"
+// and "443 " are refused instead of reinterpreted.
+fn client_parse_port(text: str) -> Result<u64, str> {
+    if text.is_empty() || text.len() > 5 {
+        return .Err("endpoint port is invalid")
+    }
+    if text.len() > 1 && text.byte(0) == 48 {
+        return .Err("endpoint port is not canonical")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if !is_digit(b) { return .Err("endpoint port is invalid") }
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    if value < 1 || value > 65535 {
+        return .Err("endpoint port is invalid")
+    }
+    .Ok(value)
+}
+
+fn client_is_canonical_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return false }
+        if part.len() > 1 && part.byte(0) == 48 { return false }
+        let value: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            if !is_digit(part.byte(i)) { return false }
+            value = value * 10 + (part.byte(i) - 48).to_u64()
+            i = i + 1
+        }
+        if value > 255 { return false }
+    }
+    true
+}
+
+// The authority must already be canonical; the client never
+// reinterprets a non-canonical spelling into a different target
+// than the operator wrote. Returns the authority unchanged.
+pub fn ssrf_canonical_authority(
+    authority: str,
+) -> Result<str, str> {
+    let (host, _port, bracketed) = match client_split_authority(authority) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if host.is_empty() || host != lower(host) ||
+       host.ends_with(".") || host.contains("%") ||
+       host.contains("_") || !is_printable_ascii(host, false) {
+        return .Err("endpoint host is not canonical")
+    }
+    if bracketed {
+        // Canonical IPv6 text only: the literal must equal the
+        // standard rendering of the address it parses to, so
+        // expanded/uppercase/zone forms are refused, and an
+        // IPv4-mapped form is refused outright (it is a second
+        // spelling of an IPv4 target).
+        let parsed = try std.sys.IpAddr.parse(host)
+        match parsed {
+            .Ok(ip) => {
+                if ip.text() != host {
+                    return .Err("endpoint host is not canonical")
+                }
+                let groups = ipv6_groups(host)
+                if groups.len() == 8 && groups[5] == 65535 &&
+                   groups[0] == 0 && groups[1] == 0 &&
+                   groups[2] == 0 && groups[3] == 0 &&
+                   groups[4] == 0 {
+                    return .Err("endpoint host is not canonical")
+                }
+            }
+            .Err(_) => return .Err("endpoint host is invalid"),
+        }
+        return .Ok(authority.clone())
+    }
+    if host_is_numeric_ip(host) {
+        // inet_aton spellings (127.1, 2130706433, 0x7f000001,
+        // 0177.0.0.1) are refused; only a canonical dotted quad
+        // may name an IPv4 endpoint.
+        if !client_is_canonical_ipv4(host) {
+            return .Err("endpoint host is not canonical")
+        }
+        return .Ok(authority.clone())
+    }
+    match validate_hostname(host) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    // A numeric final label at any magnitude is an IP spelling
+    // to some resolver, never a hostname the client will dial.
+    let labels = host.split(".")
+    let last = labels[labels.len() - 1].clone()
+    if numeric_label_value(last) >= 0 || host_is_numeric_ip(last) {
+        return .Err("endpoint host is not canonical")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= last.len() { break }
+        if !is_digit(last.byte(i)) { break }
+        if i + 1 >= last.len() {
+            return .Err("endpoint host is not canonical")
+        }
+        i = i + 1
+    }
+    .Ok(authority.clone())
+}
+
+fn client_ipv4_octets(host: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if !client_is_canonical_ipv4(host) { return out }
+    for part in host.split(".") {
+        let value: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            value = value * 10 + (part.byte(i) - 48).to_u64()
+            i = i + 1
+        }
+        out.push(value)
+    }
+    out
+}
+
+// Global unicast only. Documentation, benchmarking, CGNAT,
+// private, loopback, link-local, multicast, reserved and
+// unspecified space are all non-global; IPv6 must be inside
+// 2000::/3 minus the special-purpose blocks inside it, and an
+// IPv4-mapped address is never global here.
+pub fn ssrf_ip_is_global(ip_text: str) -> bool {
+    let parsed = try std.sys.IpAddr.parse(ip_text)
+    let ip = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if ip.text() != ip_text { return false }
+    if client_is_canonical_ipv4(ip_text) {
+        let o = client_ipv4_octets(ip_text)
+        let a = o[0]
+        let b = o[1]
+        if a == 0 || a == 10 || a == 127 { return false }
+        if a == 100 && b >= 64 && b <= 127 { return false }
+        if a == 169 && b == 254 { return false }
+        if a == 172 && b >= 16 && b <= 31 { return false }
+        if a == 192 && b == 0 { return false }
+        if a == 192 && b == 88 && o[2] == 99 { return false }
+        if a == 192 && b == 168 { return false }
+        if a == 198 && (b == 18 || b == 19) { return false }
+        if a == 198 && b == 51 && o[2] == 100 { return false }
+        if a == 203 && b == 0 && o[2] == 113 { return false }
+        if a >= 224 { return false }
+        return true
+    }
+    let groups = ipv6_groups(ip_text)
+    if groups.len() != 8 { return false }
+    if groups[0] < 8192 || groups[0] > 16383 { return false }
+    if groups[0] == 8193 && groups[1] == 3512 { return false }
+    if groups[0] == 8193 && groups[1] == 0 { return false }
+    if groups[0] == 8193 && groups[1] == 2 { return false }
+    if groups[0] >= 8193 && groups[0] <= 8193 &&
+       groups[1] >= 32 && groups[1] <= 47 { return false }
+    if groups[0] == 16383 && groups[1] >= 0 { return false }
+    true
+}
+
+// Addresses the client will not dial even with the private
+// opt-in: link-local (cloud metadata lives there), the named
+// metadata addresses, unspecified, and multicast.
+fn ssrf_ip_is_never(ip_text: str) -> bool {
+    if ip_text == "100.100.100.200" { return true }
+    if client_is_canonical_ipv4(ip_text) {
+        let o = client_ipv4_octets(ip_text)
+        if o[0] == 169 && o[1] == 254 { return true }
+        if o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0 {
+            return true
+        }
+        if o[0] >= 224 { return true }
+        return false
+    }
+    let groups = ipv6_groups(ip_text)
+    if groups.len() != 8 { return true }
+    if groups[0] >= 65024 && groups[0] <= 65215 { return true }
+    if groups[0] >= 65280 { return true }
+    let all_zero = groups[0] == 0 && groups[1] == 0 &&
+        groups[2] == 0 && groups[3] == 0 && groups[4] == 0 &&
+        groups[5] == 0 && groups[6] == 0 && groups[7] == 0
+    if all_zero { return true }
+    // fd00:ec2::254 -- the IPv6 cloud-metadata address.
+    if groups[0] == 64768 && groups[1] == 3778 &&
+       groups[2] == 0 && groups[3] == 0 && groups[4] == 0 &&
+       groups[5] == 0 && groups[6] == 0 && groups[7] == 596 {
+        return true
+    }
+    false
+}
+
+fn ssrf_ip_is_loopback(ip_text: str) -> bool {
+    if client_is_canonical_ipv4(ip_text) {
+        return client_ipv4_octets(ip_text)[0] == 127
+    }
+    ip_text == "::1"
+}
+
+// The resolved-address gate. `resolved` is every address DNS
+// returned for the authority host (or the literal itself).
+// Fail-closed in every ambiguous shape: empty or oversize
+// answers, non-canonical address text, a literal that resolved
+// to something else, localhost resolving off-loopback, and any
+// mix of global with non-global addresses.
+pub fn ssrf_check_resolved(
+    authority: str,
+    resolved: Vec<str>,
+    allow_private_endpoint: bool,
+) -> Result<bool, str> {
+    match ssrf_canonical_authority(authority) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    let (host, _port, bracketed) = match client_split_authority(authority) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if resolved.is_empty() || resolved.len() > 16 {
+        return .Err("ssrf: endpoint resolved to no usable address")
+    }
+    let global_count: u64 = 0
+    let private_count: u64 = 0
+    for addr in resolved {
+        let parsed = try std.sys.IpAddr.parse(addr)
+        match parsed {
+            .Ok(ip) => {
+                if ip.text() != addr {
+                    return .Err("ssrf: resolved address is not canonical")
+                }
+            }
+            .Err(_) => {
+                return .Err("ssrf: resolved address is not canonical")
+            }
+        }
+        if ssrf_ip_is_never(addr) {
+            return .Err("ssrf: endpoint resolves to a refused address")
+        }
+        if ssrf_ip_is_global(addr) {
+            global_count = global_count + 1
+        } else {
+            private_count = private_count + 1
+        }
+    }
+    if bracketed || client_is_canonical_ipv4(host) {
+        if resolved.len() != 1 || resolved[0] != host {
+            return .Err("ssrf: IP endpoint resolved to a different address")
+        }
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        for addr in resolved {
+            if !ssrf_ip_is_loopback(addr) {
+                return .Err("ssrf: localhost resolved off-loopback")
+            }
+        }
+    }
+    if global_count > 0 && private_count > 0 {
+        return .Err("ssrf: endpoint resolves to mixed global and private addresses")
+    }
+    if private_count > 0 && !allow_private_endpoint {
+        return .Err("ssrf: endpoint is not global; set allow_private_endpoint for a local/private S3")
+    }
+    .Ok(true)
+}
+
+// Endpoint-level gate before any DNS or dialing: the raw
+// configured endpoint must use a lowercase http/https scheme and
+// a canonical authority, and a literal/localhost non-global
+// endpoint needs the private opt-in up front.
+pub fn ssrf_validate_endpoint(
+    config: Config,
+    options: ClientOptions,
+) -> Result<bool, str> {
+    match validate_config(config) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    let text = config.endpoint
+    if text != trim(text) {
+        return .Err("endpoint is not canonical")
+    }
+    let rest = ""
+    if text.starts_with("https://") {
+        rest = text[8..text.len()].clone()
+    } else if text.starts_with("http://") {
+        rest = text[7..text.len()].clone()
+    } else {
+        return .Err("endpoint scheme must be lowercase http or https for the client")
+    }
+    let authority = rest.clone()
+    let slash = try rest.find("/")
+    match slash {
+        .Ok(at) => authority = rest[0..at].clone(),
+        .Err(_) => {}
+    }
+    match ssrf_canonical_authority(authority) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    let (host, _port, bracketed) = match client_split_authority(authority) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let literal_non_global =
+        ((bracketed || client_is_canonical_ipv4(host)) &&
+         !ssrf_ip_is_global(host)) ||
+        host == "localhost" || host.ends_with(".localhost")
+    if literal_non_global && !options.allow_private_endpoint {
+        return .Err("ssrf: endpoint is not global; set allow_private_endpoint for a local/private S3")
+    }
+    if (bracketed || client_is_canonical_ipv4(host)) &&
+       ssrf_ip_is_never(host) {
+        return .Err("ssrf: endpoint is a refused address")
+    }
+    if options.timeout_ms < 100 || options.timeout_ms > 300000 {
+        return .Err("timeout_ms must be between 100 and 300000")
+    }
+    if options.max_response_bytes < 1024 ||
+       options.max_response_bytes > 1073741824 {
+        return .Err("max_response_bytes is out of range")
+    }
+    .Ok(true)
+}
+
+// ---------- strict HTTP/1.1 response parsing ----------
+
+fn client_find_bytes(data: Vec<u8>, needle: Vec<u8>, from: u64) -> i64 {
+    if needle.is_empty() || data.len() < needle.len() { return -1 }
+    let i = from
+    loop {
+        if i + needle.len() > data.len() { return -1 }
+        let matched = true
+        let j: u64 = 0
+        loop {
+            if j >= needle.len() { break }
+            if data[i + j] != needle[j] { matched = false }
+            j = j + 1
+        }
+        if matched { return i.to_i64() }
+        i = i + 1
+    }
+}
+
+fn client_ascii_text(data: Vec<u8>) -> Result<str, str> {
+    for b in data {
+        if b > 127 || (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            return .Err("http: non-printable byte in response head")
+        }
+    }
+    let buf = std.bytes.Bytes.from_vec(data.clone())
+    match try buf.to_str() {
+        .Ok(v) => .Ok(v.clone()),
+        .Err(_) => .Err("http: response head is not valid text"),
+    }
+}
+
+fn client_parse_decimal(text: str) -> Result<u64, str> {
+    if text.is_empty() || text.len() > 19 {
+        return .Err("http: invalid decimal field")
+    }
+    if text.len() > 1 && text.byte(0) == 48 {
+        return .Err("http: non-canonical decimal field")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if !is_digit(b) { return .Err("http: invalid decimal field") }
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+fn client_parse_hex_size(text: str) -> Result<u64, str> {
+    if text.is_empty() || text.len() > 16 {
+        return .Err("http: invalid chunk size")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let digit = hex_value(text.byte(i))
+        if digit < 0 { return .Err("http: invalid chunk size") }
+        if value > 1152921504606846975 {
+            return .Err("http: chunk size overflows")
+        }
+        value = value * 16 + digit.to_u64()
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+// State machine for one response: (0 incomplete, 1 complete,
+// 2 refused). `eof` marks a closed connection, which is the
+// only terminator for a body with neither Content-Length nor
+// chunked encoding. Anything past the end of the message is
+// refused: this client sends Connection: close and never
+// pipelines, so trailing bytes are a smuggling shape.
+fn client_http_state(
+    data: Vec<u8>,
+    method: str,
+    max_body: u64,
+    eof: bool,
+) -> (u64, ClientResponse, str) {
+    let empty = ClientResponse {}
+    let head_end = client_find_bytes(data, bytes_of("\r\n\r\n"), 0)
+    if head_end < 0 {
+        if data.len() > MAX_CLIENT_HEADER_BYTES {
+            return (2, empty, "http: response headers exceed budget")
+        }
+        // A bare-LF head will never gain its CRLFCRLF terminator
+        // in a shape this parser accepts; refuse once a full
+        // blank line of either flavour is present.
+        if client_find_bytes(data, bytes_of("\n\n"), 0) >= 0 {
+            return (2, empty, "http: response head is not CRLF framed")
+        }
+        if eof {
+            return (2, empty, "http: connection closed before response head")
+        }
+        return (0, empty, "")
+    }
+    let head_len = head_end.to_u64() + 4
+    if head_len > MAX_CLIENT_HEADER_BYTES {
+        return (2, empty, "http: response headers exceed budget")
+    }
+    let head = match client_ascii_text(data.slice(0, head_len)) {
+        .Ok(v) => v,
+        .Err(m) => return (2, empty, m.clone()),
+    }
+    let lines = head.split("\r\n")
+    if lines.len() < 2 {
+        return (2, empty, "http: response head is malformed")
+    }
+    let status_line = lines[0].clone()
+    if !status_line.starts_with("HTTP/1.1 ") &&
+       !status_line.starts_with("HTTP/1.0 ") {
+        return (2, empty, "http: response status line is invalid")
+    }
+    if status_line.len() < 12 {
+        return (2, empty, "http: response status line is invalid")
+    }
+    let status = match client_parse_decimal(
+        status_line[9..12].clone(),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => return (2, empty, "http: response status is invalid"),
+    }
+    if status < 200 || status > 599 {
+        return (2, empty, "http: response status is invalid")
+    }
+    if status_line.len() > 12 && status_line.byte(12) != 32 {
+        return (2, empty, "http: response status line is invalid")
+    }
+    let headers = Vec.new<(str, str)>()
+    let content_length: i64 = -1
+    let chunked = false
+    let i: u64 = 1
+    loop {
+        if i >= lines.len() { break }
+        let line = lines[i].clone()
+        i = i + 1
+        if line.is_empty() { continue }
+        if line.len() > 8192 {
+            return (2, empty, "http: response header line exceeds budget")
+        }
+        if line.byte(0) == 32 || line.byte(0) == 9 {
+            return (2, empty, "http: folded response header refused")
+        }
+        let colon = try line.find(":")
+        let at = match colon {
+            .Ok(v) => v,
+            .Err(_) => return (2, empty, "http: response header is malformed"),
+        }
+        let name = lower(line[0..at].clone())
+        if name.is_empty() || name.len() > 128 {
+            return (2, empty, "http: response header name is invalid")
+        }
+        let j: u64 = 0
+        loop {
+            if j >= name.len() { break }
+            if !is_token_char(name.byte(j)) {
+                return (2, empty, "http: response header name is invalid")
+            }
+            j = j + 1
+        }
+        let value = trim(line[at + 1..line.len()].clone())
+        if value.len() > 8192 || has_control_chars(value) {
+            return (2, empty, "http: response header value is invalid")
+        }
+        headers.push((name.clone(), value.clone()))
+        if headers.len() > MAX_CLIENT_HEADERS {
+            return (2, empty, "http: too many response headers")
+        }
+        if name == "content-length" {
+            let parsed = match client_parse_decimal(value) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    return (2, empty, "http: content-length is invalid")
+                }
+            }
+            if content_length >= 0 &&
+               content_length.to_u64() != parsed {
+                return (2, empty, "http: conflicting content-length headers")
+            }
+            content_length = parsed.to_i64()
+        }
+        if name == "transfer-encoding" {
+            if lower(value) != "chunked" {
+                return (2, empty, "http: unsupported transfer-encoding")
+            }
+            if chunked {
+                return (2, empty, "http: duplicate transfer-encoding")
+            }
+            chunked = true
+        }
+        if name == "content-encoding" && lower(value) != "identity" {
+            return (2, empty, "http: unsupported content-encoding")
+        }
+    }
+    if chunked && content_length >= 0 {
+        return (2, empty, "http: chunked and content-length together refused")
+    }
+    let rest = data.slice(head_len, data.len())
+    let no_body = method == "HEAD" || status == 204 || status == 304
+    if no_body {
+        if !rest.is_empty() {
+            return (2, empty, "http: unexpected body bytes")
+        }
+        if !eof && method != "HEAD" && status != 204 &&
+           status != 304 {
+            return (0, empty, "")
+        }
+        return (1, ClientResponse { status, headers, body: [] }, "")
+    }
+    if chunked {
+        let body = Vec.new<u8>()
+        let pos: u64 = 0
+        loop {
+            let line_end = client_find_bytes(
+                rest, bytes_of("\r\n"), pos,
+            )
+            if line_end < 0 {
+                if eof {
+                    return (2, empty, "http: connection closed inside chunked body")
+                }
+                return (0, empty, "")
+            }
+            let size_line = match client_ascii_text(
+                rest.slice(pos, line_end.to_u64()),
+            ) {
+                .Ok(v) => v,
+                .Err(m) => return (2, empty, m.clone()),
+            }
+            let size_text = size_line.clone()
+            let semi = try size_line.find(";")
+            match semi {
+                .Ok(at) => size_text = trim(
+                    size_line[0..at].clone(),
+                ),
+                .Err(_) => size_text = trim(size_line),
+            }
+            let size = match client_parse_hex_size(size_text) {
+                .Ok(v) => v,
+                .Err(m) => return (2, empty, m.clone()),
+            }
+            pos = line_end.to_u64() + 2
+            if size == 0 {
+                // Trailer section: bounded header lines, then a
+                // final CRLF. Trailer content-length /
+                // transfer-encoding is a smuggling shape.
+                loop {
+                    let t_end = client_find_bytes(
+                        rest, bytes_of("\r\n"), pos,
+                    )
+                    if t_end < 0 {
+                        if eof {
+                            return (2, empty, "http: connection closed inside trailers")
+                        }
+                        return (0, empty, "")
+                    }
+                    if t_end.to_u64() == pos {
+                        pos = pos + 2
+                        break
+                    }
+                    let trailer = match client_ascii_text(
+                        rest.slice(pos, t_end.to_u64()),
+                    ) {
+                        .Ok(v) => v,
+                        .Err(m) => return (2, empty, m.clone()),
+                    }
+                    let t_lower = lower(trailer)
+                    if t_lower.starts_with("content-length:") ||
+                       t_lower.starts_with("transfer-encoding:") ||
+                       trailer.byte(0) == 32 || trailer.byte(0) == 9 {
+                        return (2, empty, "http: refused trailer header")
+                    }
+                    pos = t_end.to_u64() + 2
+                    if pos > MAX_CLIENT_HEADER_BYTES {
+                        return (2, empty, "http: trailers exceed budget")
+                    }
+                }
+                if pos != rest.len() {
+                    return (2, empty, "http: trailing bytes after response")
+                }
+                return (1, ClientResponse { status, headers, body }, "")
+            }
+            if body.len() + size > max_body {
+                return (2, empty, "http: response body exceeds budget")
+            }
+            if pos + size + 2 > rest.len() {
+                if eof {
+                    return (2, empty, "http: connection closed inside chunk")
+                }
+                return (0, empty, "")
+            }
+            if rest[pos + size] != 13 || rest[pos + size + 1] != 10 {
+                return (2, empty, "http: chunk is not CRLF terminated")
+            }
+            let k: u64 = 0
+            loop {
+                if k >= size { break }
+                body.push(rest[pos + k])
+                k = k + 1
+            }
+            pos = pos + size + 2
+        }
+    }
+    if content_length >= 0 {
+        let want = content_length.to_u64()
+        if want > max_body {
+            return (2, empty, "http: response body exceeds budget")
+        }
+        if rest.len() < want {
+            if eof {
+                return (2, empty, "http: connection closed inside body")
+            }
+            return (0, empty, "")
+        }
+        if rest.len() > want {
+            return (2, empty, "http: trailing bytes after response")
+        }
+        return (1, ClientResponse { status, headers, body: rest }, "")
+    }
+    if rest.len() > max_body {
+        return (2, empty, "http: response body exceeds budget")
+    }
+    if !eof { return (0, empty, "") }
+    (1, ClientResponse { status, headers, body: rest }, "")
+}
+
+// Parse one complete HTTP response (connection-close framing).
+// Exposed for tests and for callers with their own transport;
+// the built-in client uses the same parser incrementally.
+pub fn parse_http_response(
+    data: Vec<u8>,
+    method: str,
+    max_body: u64,
+) -> Result<ClientResponse, str> {
+    let (state, resp, message) = client_http_state(
+        data, method, max_body, true,
+    )
+    if state == 1 { return .Ok(resp) }
+    if message.is_empty() {
+        return .Err("http: incomplete response")
+    }
+    .Err(message)
+}
+
+// ---------- real transport ----------
+
+pub linear enum ClientTransport {
+    Plain(std.os.Fd),
+    Tls(tls.io.Stream),
+}
+
+fn client_now_epoch(now_epoch: u64) -> u64 needs { std.sys.Clock } {
+    if now_epoch > 0 { return now_epoch }
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}
+
+fn client_tls_seed() -> Result<[u8; 32], str>
+    needs { std.sys.Random }
+{
+    let entropy: Vec<u8> = try { std.sys.Random.bytes(32)? } catch {
+        _ => return .Err("tls: cannot obtain OS entropy; refusing connection (no fallback seed)")
+    }
+    if entropy.len() != 32 {
+        return .Err("tls: OS entropy returned the wrong length")
+    }
+    let distinct: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        let seen = false
+        let j: u64 = 0
+        loop {
+            if j >= i { break }
+            if entropy[j] == entropy[i] { seen = true }
+            j = j + 1
+        }
+        if !seen { distinct = distinct + 1 }
+        i = i + 1
+    }
+    if distinct < 8 {
+        return .Err("tls: OS entropy looks degenerate; refusing connection")
+    }
+    .Ok([
+        entropy[0], entropy[1], entropy[2], entropy[3],
+        entropy[4], entropy[5], entropy[6], entropy[7],
+        entropy[8], entropy[9], entropy[10], entropy[11],
+        entropy[12], entropy[13], entropy[14], entropy[15],
+        entropy[16], entropy[17], entropy[18], entropy[19],
+        entropy[20], entropy[21], entropy[22], entropy[23],
+        entropy[24], entropy[25], entropy[26], entropy[27],
+        entropy[28], entropy[29], entropy[30], entropy[31],
+    ])
+}
+
+fn client_upgrade_tls(
+    options: ClientOptions,
+    server_host: str,
+    move fd: std.os.Fd,
+    deadline_ns: i64,
+) -> Result<ClientTransport, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let roots: tls.TrustStore = if options.tls_root_pem.is_empty() {
+        match try tls.TrustStore.system() {
+            .Ok(store) => store,
+            .Err(_) => {
+                std.os.close_quiet(move fd)
+                return .Err("tls: cannot load system TLS roots")
+            }
+        }
+    } else {
+        let pem: Vec<u8> = match try std.sys.Fs.read(
+            options.tls_root_pem,
+        ) {
+            .Ok(bytes) => bytes,
+            .Err(_) => {
+                std.os.close_quiet(move fd)
+                return .Err("tls: cannot read TLS root PEM file")
+            }
+        }
+        if pem.len() > 1048576 {
+            std.os.close_quiet(move fd)
+            return .Err("tls: TLS root PEM file exceeds budget")
+        }
+        match try tls.TrustStore.from_pem(pem) {
+            .Ok(store) => store,
+            .Err(_) => {
+                std.os.close_quiet(move fd)
+                return .Err("tls: cannot parse TLS root PEM file")
+            }
+        }
+    }
+    let server_name = match try tls.ServerName.parse(server_host) {
+        .Ok(name) => name,
+        .Err(_) => {
+            std.os.close_quiet(move fd)
+            return .Err("tls: invalid TLS server name")
+        }
+    }
+    let seed = match client_tls_seed() {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.os.close_quiet(move fd)
+            return .Err(m.clone())
+        }
+    }
+    let nb: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?; true
+    } catch { _ => false }
+    if !nb {
+        std.mem.volatile_zero(mut seed)
+        std.os.close_quiet(move fd)
+        return .Err("tls: cannot set socket nonblocking")
+    }
+    let cfg = tls.ClientConfig { server_name, roots, alpn: [] }
+    let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns }
+    let hs = match try tls.io.Handshake.client_manual(
+        move cfg, move fd, seed, now,
+    ) {
+        .Ok(h) => h,
+        .Err(e) => {
+            std.mem.volatile_zero(mut seed)
+            return .Err("tls: cannot start TLS handshake: ${e}")
+        }
+    }
+    std.mem.volatile_zero(mut seed)
+    loop (cur: tls.io.Handshake = hs) {
+        match try cur.advance() {
+            .Err(e) => return .Err("tls: TLS handshake failed: ${e}"),
+            .Ok(.Open { stream }) => return .Ok(.Tls(stream)),
+            .Ok(.Waiting { hs: waiting }) => {
+                if std.sys.Clock.wall().ns >= deadline_ns {
+                    waiting.close()
+                    return .Err("tls: TLS handshake timed out")
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(waiting)
+            }
+        }
+    }
+}
+
+fn client_close(move transport: ClientTransport)
+    needs { std.os.Libc, std.sys.Net, tls.Tls }
+{
+    match move transport {
+        .Plain(fd) => std.os.close_quiet(move fd),
+        .Tls(stream) => stream.close(),
+    }
+}
+
+// Write all bytes before the deadline. Returns the transport
+// either way so the caller owns closing it exactly once.
+fn client_write_all(
+    move transport: ClientTransport,
+    data: Vec<u8>,
+    deadline_ns: i64,
+) -> (ClientTransport, Result<bool, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    match move transport {
+        .Plain(fd) => {
+            let bytes = std.bytes.Bytes.from_vec(data.clone())
+            let offset: u64 = 0
+            loop {
+                if offset >= bytes.len() {
+                    return (.Plain(fd), .Ok(true))
+                }
+                let sent: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.send_from(fd, bytes, offset)?)
+                } catch { e => .Err(e) }
+                match sent {
+                    .Ok(n) => {
+                        if n == 0 {
+                            return (.Plain(fd), .Err("transport: connection closed while writing"))
+                        }
+                        offset = offset + n
+                    }
+                    .Err(e) => {
+                        if e.kind is .WouldBlock {
+                            if std.sys.Clock.wall().ns >= deadline_ns {
+                                return (.Plain(fd), .Err("transport: write timed out"))
+                            }
+                            std.sys.Clock.sleep(std.time.millis(1))
+                        } else {
+                            return (.Plain(fd), .Err("transport: write failed"))
+                        }
+                    }
+                }
+            }
+        }
+        .Tls(stream) => {
+            let offset: u64 = 0
+            loop (cur: tls.io.Stream = stream) {
+                if offset >= data.len() {
+                    return (.Tls(cur), .Ok(true))
+                }
+                let (next, flow) = cur.write(
+                    data.slice(offset, data.len()),
+                )
+                match flow {
+                    .Moved { n } => {
+                        if n == 0 {
+                            return (.Tls(next), .Err("transport: connection closed while writing"))
+                        }
+                        offset = offset + n
+                        continue(next)
+                    }
+                    .Blocked => {
+                        if std.sys.Clock.wall().ns >= deadline_ns {
+                            return (.Tls(next), .Err("transport: write timed out"))
+                        }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        continue(next)
+                    }
+                    .Ended => {
+                        return (.Tls(next), .Err("transport: connection closed while writing"))
+                    }
+                    .Failed { .. } => {
+                        return (.Tls(next), .Err("transport: write failed"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Read one chunk. (transport, bytes, eof, error)
+fn client_read_chunk(
+    move transport: ClientTransport,
+    deadline_ns: i64,
+) -> (ClientTransport, Vec<u8>, bool, str)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    match move transport {
+        .Plain(fd) => {
+            loop {
+                let chunk = std.bytes.Bytes.with_capacity(16384)
+                let got: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.recv(fd, mut chunk)?)
+                } catch { e => .Err(e) }
+                match got {
+                    .Ok(n) => {
+                        if n == 0 {
+                            return (.Plain(fd), [], true, "")
+                        }
+                        return (.Plain(fd), chunk.into_vec(), false, "")
+                    }
+                    .Err(e) => {
+                        if e.kind is .WouldBlock {
+                            if std.sys.Clock.wall().ns >= deadline_ns {
+                                return (.Plain(fd), [], false, "transport: read timed out")
+                            }
+                            std.sys.Clock.sleep(std.time.millis(1))
+                        } else {
+                            return (.Plain(fd), [], false, "transport: read failed")
+                        }
+                    }
+                }
+            }
+        }
+        .Tls(stream) => {
+            loop (cur: tls.io.Stream = stream) {
+                let plain = std.bytes.Bytes.with_capacity(16384)
+                let (next, flow) = cur.read(mut plain)
+                match flow {
+                    .Moved { .. } => {
+                        return (.Tls(next), plain.into_vec(), false, "")
+                    }
+                    .Blocked => {
+                        if std.sys.Clock.wall().ns >= deadline_ns {
+                            return (.Tls(next), [], false, "transport: read timed out")
+                        }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        continue(next)
+                    }
+                    .Ended => return (.Tls(next), [], true, ""),
+                    .Failed { .. } => {
+                        return (.Tls(next), [], false, "transport: read failed")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Validate a signed Request before it can reach a socket: this
+// client is not a generic fetcher. The method, path, query and
+// headers must be exactly the shape the builders emit, the Host
+// must be the canonical authority being dialed, hop-by-hop
+// headers are refused, and the signed payload hash must match
+// the body actually sent.
+fn client_validate_request(
+    config: Config,
+    req: Request,
+) -> Result<(str, str, u64), str> {
+    let ep = match parse_endpoint(config) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let methods = ["GET", "PUT", "POST", "DELETE", "HEAD"]
+    let method_ok = false
+    for m in methods {
+        if req.method == m { method_ok = true }
+    }
+    if !method_ok { return .Err("client: method is not allowed") }
+    match ssrf_canonical_authority(req.host) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    // The dialed authority is either the endpoint authority
+    // (path style) or bucket.endpoint-authority (virtual-host).
+    if req.host != ep.host &&
+       req.host != "${config.bucket}.${ep.host}" {
+        return .Err("client: request host does not match the configured endpoint")
+    }
+    if req.path.is_empty() || !req.path.starts_with("/") ||
+       has_control_chars(req.path) || req.path.contains(" ") ||
+       req.path.contains("#") || req.path.contains("\\") {
+        return .Err("client: request path is invalid")
+    }
+    if has_control_chars(req.query) || req.query.contains(" ") ||
+       req.query.contains("#") {
+        return .Err("client: request query is invalid")
+    }
+    let expected_url = if req.query.is_empty() {
+        "${ep.scheme}://${req.host}${req.path}"
+    } else {
+        "${ep.scheme}://${req.host}${req.path}?${req.query}"
+    }
+    if req.url != expected_url {
+        return .Err("client: request url does not match its parts")
+    }
+    let host_count: u64 = 0
+    let length_count: u64 = 0
+    let authorization = ""
+    let payload_header = ""
+    for h in req.headers {
+        let name = lower(h.0)
+        if h.0 != name || name.is_empty() || name.len() > 128 ||
+           has_control_chars(h.1) || !is_printable_ascii(h.1, true) {
+            return .Err("client: request header is invalid")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= name.len() { break }
+            if !is_token_char(name.byte(i)) {
+                return .Err("client: request header is invalid")
+            }
+            i = i + 1
+        }
+        if name == "host" {
+            host_count = host_count + 1
+            if h.1 != req.host {
+                return .Err("client: host header does not match request host")
+            }
+        }
+        if name == "content-length" {
+            length_count = length_count + 1
+            if h.1 != "${req.body.len()}" {
+                return .Err("client: content-length does not match body")
+            }
+        }
+        if name == "authorization" { authorization = h.1.clone() }
+        if name == "x-amz-content-sha256" {
+            payload_header = h.1.clone()
+        }
+        if name == "connection" || name == "transfer-encoding" ||
+           name == "te" || name == "trailer" ||
+           name == "proxy-authorization" || name == "upgrade" ||
+           name == "expect" {
+            return .Err("client: hop-by-hop request header refused")
+        }
+    }
+    if host_count != 1 || length_count != 1 {
+        return .Err("client: request needs exactly one host and content-length")
+    }
+    if !authorization.starts_with("AWS4-HMAC-SHA256 Credential=") ||
+       payload_header != sha256_hex(req.body) ||
+       req.payload_hash != payload_header {
+        return .Err("client: request is not a signed S3 request for this body")
+    }
+    let (host, port, _bracketed) = match client_split_authority(req.host) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let dial_port = if port > 0 { port }
+        else if ep.scheme == "https" { 443 } else { 80 }
+    .Ok((ep.scheme, host, dial_port))
+}
+
+
+// Dial validated addresses in resolver order until one answers,
+// bounded by the overall deadline.
+fn client_dial(
+    resolved: Vec<str>,
+    idx: u64,
+    dial_port: u64,
+    deadline_ns: i64,
+) -> Option<std.os.Fd>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock }
+{
+    if idx >= resolved.len() { return .None }
+    let remaining_ms = (deadline_ns - std.sys.Clock.wall().ns) / 1000000
+    if remaining_ms <= 0 { return .None }
+    let socket_addr = match try std.sys.SocketAddr.parse_ip(
+        resolved[idx], dial_port.to_u16(),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => return client_dial(
+            resolved, idx + 1, dial_port, deadline_ns,
+        ),
+    }
+    let limit = std.os.Timespec {
+        sec: remaining_ms / 1000,
+        nsec: (remaining_ms % 1000) * 1000000,
+    }
+    match try std.os.tcp_connect_addr(socket_addr, .Some(limit)) {
+        .Ok(fd) => .Some(move fd),
+        .Err(_) => client_dial(resolved, idx + 1, dial_port, deadline_ns),
+    }
+}
+
+// Send one signed Request to the configured endpoint and return
+// the parsed response. Redirects are refused, never followed:
+// a 3xx from an S3 endpoint is how a signed request would be
+// retargeted at an internal service. Non-3xx error statuses are
+// returned for the caller (the client_* helpers convert them).
+pub fn client_send_request(
+    config: Config,
+    req: Request,
+    options: ClientOptions,
+) -> Result<ClientResponse, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    match ssrf_validate_endpoint(config, options) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    let (scheme, dial_host, dial_port) = match client_validate_request(
+        config, req,
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    // Resolve once, validate every answer, dial a pinned
+    // address. IP literals and localhost never go to DNS.
+    let resolved = Vec.new<str>()
+    if client_is_canonical_ipv4(dial_host) ||
+       ipv6_groups(dial_host).len() == 8 {
+        resolved.push(dial_host.clone())
+    } else if dial_host == "localhost" ||
+              dial_host.ends_with(".localhost") {
+        resolved.push("127.0.0.1")
+        resolved.push("::1")
+    } else {
+        let addrs: Vec<str> = try {
+            std.sys.Dns.resolve(dial_host)?
+        } catch {
+            _ => return .Err("transport: DNS resolution failed")
+        }
+        for addr in addrs { resolved.push(addr.clone()) }
+    }
+    match ssrf_check_resolved(
+        req.host, resolved, options.allow_private_endpoint,
+    ) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(m),
+    }
+    let deadline_ns = std.sys.Clock.wall().ns +
+        options.timeout_ms.to_i64() * 1000000
+    let fd = match client_dial(resolved, 0, dial_port, deadline_ns) {
+        .Some(v) => move v,
+        .None => return .Err("transport: cannot connect to endpoint"),
+    }
+    let transport: ClientTransport = if scheme == "https" {
+        match client_upgrade_tls(options, dial_host, move fd, deadline_ns) {
+            .Ok(v) => move v,
+            .Err(m) => return .Err(m.clone()),
+        }
+    } else {
+        let nb: bool = try {
+            std.sys.Net.set_nonblocking(fd, true)?; true
+        } catch { _ => false }
+        if !nb {
+            std.os.close_quiet(move fd)
+            return .Err("transport: cannot set socket nonblocking")
+        }
+        .Plain(fd)
+    }
+    let target = if req.query.is_empty() {
+        req.path.clone()
+    } else {
+        "${req.path}?${req.query}"
+    }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("${req.method} ${target} HTTP/1.1\r\n")
+    for h in req.headers {
+        wire.push_str("${h.0}: ${h.1}\r\n")
+    }
+    wire.push_str("accept-encoding: identity\r\n")
+    wire.push_str("connection: close\r\n")
+    wire.push_str("\r\n")
+    wire.push_bytes(req.body)
+    let (transport, written) = client_write_all(
+        move transport, wire.into_vec(), deadline_ns,
+    )
+    match written {
+        .Ok(_) => {}
+        .Err(m) => {
+            client_close(move transport)
+            return .Err(m.clone())
+        }
+    }
+    let data = Vec.new<u8>()
+    let cur = move transport
+    loop {
+        let (state, resp, message) = client_http_state(
+            data, req.method, options.max_response_bytes, false,
+        )
+        if state == 1 {
+            client_close(move cur)
+            if resp.status >= 300 && resp.status < 400 {
+                return .Err("client: redirect refused (HTTP ${resp.status})")
+            }
+            return .Ok(resp)
+        }
+        if state == 2 {
+            client_close(move cur)
+            return .Err(message)
+        }
+        if data.len() > MAX_CLIENT_HEADER_BYTES +
+           options.max_response_bytes + 1048576 {
+            client_close(move cur)
+            return .Err("http: response exceeds budget")
+        }
+        let (next, chunk, eof, read_error) = client_read_chunk(
+            move cur, deadline_ns,
+        )
+        cur = move next
+        if !read_error.is_empty() {
+            client_close(move cur)
+            return .Err(read_error)
+        }
+        for b in chunk { data.push(b) }
+        if eof {
+            let (final_state, final_resp, final_message) =
+                client_http_state(
+                    data, req.method, options.max_response_bytes, true,
+                )
+            client_close(move cur)
+            if final_state != 1 {
+                if final_message.is_empty() {
+                    return .Err("http: incomplete response")
+                }
+                return .Err(final_message)
+            }
+            if final_resp.status >= 300 && final_resp.status < 400 {
+                return .Err("client: redirect refused (HTTP ${final_resp.status})")
+            }
+            return .Ok(final_resp)
+        }
+    }
+}
+
+// ---------- high-level client operations ----------
+
+fn client_expect(
+    move resp: ClientResponse,
+    allowed: Vec<u64>,
+    what: str,
+) -> Result<ClientResponse, str> {
+    for status in allowed {
+        if resp.status == status { return .Ok(resp) }
+    }
+    let text = match client_ascii_text(resp.body) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let detail = parse_error_xml(text)
+    if detail.is_empty() {
+        return .Err("${what} failed: HTTP ${resp.status}")
+    }
+    .Err("${what} failed: HTTP ${resp.status} ${detail}")
+}
+
+fn client_body_text(resp: ClientResponse) -> Result<str, str> {
+    let buf = std.bytes.Bytes.from_vec(resp.body.clone())
+    match try buf.to_str() {
+        .Ok(v) => .Ok(v.clone()),
+        .Err(_) => .Err("client: response body is not valid UTF-8"),
+    }
+}
+
+pub fn client_put(
+    config: Config,
+    key: str,
+    body: Vec<u8>,
+    put_options: PutOptions,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<ClientResponse, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_put(
+        config, key, body, put_options, client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    client_expect(move resp, [200], "put")
+}
+
+pub fn client_get(
+    config: Config,
+    key: str,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<ClientResponse, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_get(
+        config, key, client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let ok = match client_expect(move resp, [200], "get") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if config.max_object_bytes > 0 &&
+       ok.body.len() > config.max_object_bytes {
+        return .Err("get: object exceeds max_object_bytes")
+    }
+    .Ok(ok)
+}
+
+pub fn client_head(
+    config: Config,
+    key: str,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<ClientResponse, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_head(
+        config, key, client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    client_expect(move resp, [200], "head")
+}
+
+pub fn client_delete(
+    config: Config,
+    key: str,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<ClientResponse, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_delete(
+        config, key, client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    client_expect(move resp, [200, 204], "delete")
+}
+
+pub fn client_list(
+    config: Config,
+    prefix: str,
+    delimiter: str,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<ListResult, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_list(
+        config, prefix, delimiter, "", 0, client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let ok = match client_expect(move resp, [200], "list") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let text = match client_body_text(ok) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    parse_list_xml_checked(text)
+}
+
+pub fn client_create_multipart(
+    config: Config,
+    key: str,
+    put_options: PutOptions,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<str, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_create_multipart(
+        config, key, put_options, client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let ok = match client_expect(move resp, [200], "create multipart") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let text = match client_body_text(ok) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    parse_create_multipart_xml(text)
+}
+
+// Upload one part; returns the server ETag for the complete call.
+pub fn client_upload_part(
+    config: Config,
+    key: str,
+    upload_id: str,
+    part_number: u64,
+    body: Vec<u8>,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<str, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_upload_part(
+        config, key, upload_id, part_number, body,
+        client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let ok = match client_expect(move resp, [200], "upload part") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let etag = ok.header("etag")
+    match validate_etag(etag) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("upload part: server returned no valid ETag"),
+    }
+}
+
+pub fn client_complete_multipart(
+    config: Config,
+    key: str,
+    upload_id: str,
+    parts: Vec<MultipartPart>,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<ClientResponse, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_complete_multipart(
+        config, key, upload_id, parts, client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let ok = match client_expect(move resp, [200], "complete multipart") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let text = match client_body_text(ok.clone()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match parse_complete_multipart_xml(text) {
+        .Ok(_) => .Ok(ok),
+        .Err(m) => .Err(m),
+    }
+}
+
+pub fn client_abort_multipart(
+    config: Config,
+    key: str,
+    upload_id: str,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<ClientResponse, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let req = match build_abort_multipart(
+        config, key, upload_id, client_now_epoch(now_epoch),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resp = match client_send_request(config, req, options) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    client_expect(move resp, [200, 204], "abort multipart")
+}
+
+// Whole-object multipart upload: create, upload every part,
+// complete. On any failure after create, abort is attempted
+// best-effort and the original error is returned, so a failed
+// upload does not leave billable parts behind silently. The
+// object-size cap and the active-content sniff apply to the
+// whole body, exactly as for a single-part put. now_epoch 0
+// signs each step with the wall clock at that step.
+pub fn client_upload_multipart(
+    config: Config,
+    key: str,
+    body: Vec<u8>,
+    put_options: PutOptions,
+    part_size: u64,
+    options: ClientOptions,
+    now_epoch: u64,
+) -> Result<ClientResponse, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    if body.is_empty() {
+        return .Err("multipart upload needs a non-empty body; use client_put")
+    }
+    if part_size == 0 || part_size > MAX_MULTIPART_PART_BYTES {
+        return .Err("part_size is out of range")
+    }
+    if part_size < MIN_MULTIPART_PART_BYTES &&
+       !options.allow_small_parts {
+        return .Err("part_size is below the 5 MiB S3 minimum; set allow_small_parts only for a local mock")
+    }
+    if config.max_object_bytes > 0 &&
+       body.len() > config.max_object_bytes {
+        return .Err("object exceeds max_object_bytes")
+    }
+    let part_count = (body.len() + part_size - 1) / part_size
+    if part_count > MAX_MULTIPART_PARTS {
+        return .Err("multipart upload needs more than 10000 parts")
+    }
+    let effective_options = put_options.clone()
+    if body_looks_active(body) && !put_options.allow_active_content {
+        effective_options.content_type = "application/octet-stream"
+        effective_options.content_disposition = "attachment"
+    }
+    let upload_id = match client_create_multipart(
+        config, key, effective_options, options, now_epoch,
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let parts = Vec.new<MultipartPart>()
+    let offset: u64 = 0
+    let part_number: u64 = 1
+    loop {
+        if offset >= body.len() { break }
+        let end = if offset + part_size > body.len() {
+            body.len()
+        } else {
+            offset + part_size
+        }
+        let chunk = body.slice(offset, end)
+        let is_last = end >= body.len()
+        if !is_last && chunk.len() < MIN_MULTIPART_PART_BYTES &&
+           !options.allow_small_parts {
+            let _ = client_abort_multipart(
+                config, key, upload_id, options, now_epoch,
+            )
+            return .Err("multipart part is below the 5 MiB S3 minimum")
+        }
+        match client_upload_part(
+            config, key, upload_id, part_number, chunk,
+            options, now_epoch,
+        ) {
+            .Ok(etag) => parts.push(MultipartPart {
+                part_number, etag,
+            }),
+            .Err(m) => {
+                let _ = client_abort_multipart(
+                    config, key, upload_id, options, now_epoch,
+                )
+                return .Err(m.clone())
+            }
+        }
+        offset = end
+        part_number = part_number + 1
+    }
+    match client_complete_multipart(
+        config, key, upload_id, parts, options, now_epoch,
+    ) {
+        .Ok(resp) => .Ok(resp),
+        .Err(m) => {
+            let _ = client_abort_multipart(
+                config, key, upload_id, options, now_epoch,
+            )
+            .Err(m.clone())
+        }
+    }
+}

@@ -1,0 +1,329 @@
+namespace bloodstack_storage
+
+// Adversarial tests for the real client: multipart builders and
+// parsers, SSRF-canonical endpoint/resolved-address gates, and
+// the strict HTTP response parser. The live transport itself is
+// covered end to end by scripts/mock-s3-test.sh (the mock
+// verifies SigV4 independently).
+
+fn client_test_config() -> Config {
+    Config {
+        endpoint: "https://s3.example.com",
+        region_name: "us-east-1",
+        bucket: "photos",
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        path_style: true,
+    }
+}
+
+test "multipart builders sign create part complete abort" {
+    let config = client_test_config()
+    let now: u64 = 1767225600
+    let create = ok_req(build_create_multipart(
+        config, "cats/big.bin",
+        PutOptions { content_type: "application/octet-stream" }, now,
+    ))
+    assert create.method == "POST"
+    assert create.query == "uploads="
+    assert header(create, "authorization").starts_with(
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/",
+    )
+    let part = ok_req(build_upload_part(
+        config, "cats/big.bin", "upload-123", 2, bytes_of("chunk"), now,
+    ))
+    assert part.method == "PUT"
+    assert part.query == "partNumber=2&uploadId=upload-123"
+    assert part.payload_hash == sha256_hex(bytes_of("chunk"))
+    let complete = ok_req(build_complete_multipart(
+        config, "cats/big.bin", "upload-123",
+        [
+            MultipartPart { part_number: 1, etag: "\"aaa\"" },
+            MultipartPart { part_number: 2, etag: "\"bbb\"" },
+        ],
+        now,
+    ))
+    assert complete.method == "POST"
+    assert complete.query == "uploadId=upload-123"
+    let body = finish_bytes(std.bytes.Bytes.from_vec(complete.body))
+    assert body.contains("<PartNumber>1</PartNumber>")
+    assert body.contains("<ETag>&quot;bbb&quot;</ETag>")
+    let abort = ok_req(build_abort_multipart(
+        config, "cats/big.bin", "upload-123", now,
+    ))
+    assert abort.method == "DELETE"
+    assert abort.query == "uploadId=upload-123"
+    // Active declared type is downgraded at create, like put.
+    let active = ok_req(build_create_multipart(
+        config, "page.html", PutOptions { content_type: "text/html" }, now,
+    ))
+    assert header(active, "content-type") == "application/octet-stream"
+}
+
+test "multipart builders refuse adversarial parts and ids" {
+    let config = client_test_config()
+    let now: u64 = 1767225600
+    assert build_upload_part(
+        config, "k.bin", "id", 0, bytes_of("x"), now,
+    ) is .Err(_)
+    assert build_upload_part(
+        config, "k.bin", "id", 10001, bytes_of("x"), now,
+    ) is .Err(_)
+    assert build_upload_part(
+        config, "k.bin", "id\r\nInjected: 1", 1, bytes_of("x"), now,
+    ) is .Err(_)
+    assert build_upload_part(
+        config, "k.bin", "id&partNumber=9", 1, bytes_of("x"), now,
+    ) is .Err(_)
+    assert build_abort_multipart(config, "k.bin", "", now) is .Err(_)
+    // Out-of-order, duplicate, empty, and etag-injection completes.
+    assert build_complete_multipart(
+        config, "k.bin", "id",
+        [
+            MultipartPart { part_number: 2, etag: "\"a\"" },
+            MultipartPart { part_number: 1, etag: "\"b\"" },
+        ],
+        now,
+    ) is .Err(_)
+    assert build_complete_multipart(
+        config, "k.bin", "id",
+        [
+            MultipartPart { part_number: 1, etag: "\"a\"" },
+            MultipartPart { part_number: 1, etag: "\"b\"" },
+        ],
+        now,
+    ) is .Err(_)
+    assert build_complete_multipart(
+        config, "k.bin", "id", [], now,
+    ) is .Err(_)
+    assert build_complete_multipart(
+        config, "k.bin", "id",
+        [MultipartPart {
+            part_number: 1,
+            etag: "\"a\"</ETag></Part><Part><PartNumber>9",
+        }],
+        now,
+    ) is .Err(_)
+    assert build_complete_multipart(
+        config, "k.bin", "id",
+        [MultipartPart { part_number: 1, etag: "" }],
+        now,
+    ) is .Err(_)
+}
+
+test "multipart xml parsers are bounded and fail closed" {
+    let created = parse_create_multipart_xml(
+        "<InitiateMultipartUploadResult><Bucket>photos</Bucket><Key>k.bin</Key><UploadId>abc-123</UploadId></InitiateMultipartUploadResult>",
+    )
+    assert ok_str(created) == "abc-123"
+    assert parse_create_multipart_xml(
+        "<InitiateMultipartUploadResult><UploadId>a</UploadId><UploadId>b</UploadId></InitiateMultipartUploadResult>",
+    ) is .Err(_)
+    assert parse_create_multipart_xml(
+        "<InitiateMultipartUploadResult></InitiateMultipartUploadResult>",
+    ) is .Err(_)
+    assert parse_create_multipart_xml(
+        "<!DOCTYPE x [<!ENTITY e \"boom\">]><InitiateMultipartUploadResult><UploadId>&e;</UploadId></InitiateMultipartUploadResult>",
+    ) is .Err(_)
+    assert parse_create_multipart_xml(
+        "<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>",
+    ) is .Err(_)
+    // HTTP 200 with an Error body is a failed complete.
+    assert parse_complete_multipart_xml(
+        "<Error><Code>InvalidPart</Code><Message>bad</Message></Error>",
+    ) is .Err(_)
+    assert parse_complete_multipart_xml(
+        "<CompleteMultipartUploadResult><ETag>\"x-2\"</ETag></CompleteMultipartUploadResult>",
+    ) is .Ok(_)
+    assert parse_complete_multipart_xml("") is .Ok(_)
+}
+
+test "ssrf canonical authority refuses reinterpreted hosts" {
+    assert ssrf_canonical_authority("s3.example.com") is .Ok(_)
+    assert ssrf_canonical_authority("s3.example.com:443") is .Ok(_)
+    assert ssrf_canonical_authority("127.0.0.1:9000") is .Ok(_)
+    assert ssrf_canonical_authority("[2001:4860:4860::8888]") is .Ok(_)
+    assert ssrf_canonical_authority("[::1]:9000") is .Ok(_)
+    // Case, trailing dot, inet_aton spellings, octal, hex,
+    // single-integer, leading-zero port, underscore, percent,
+    // expanded/uppercase/mapped IPv6, zone id, numeric TLD.
+    for bad in [
+        "S3.Example.COM", "s3.example.com.", "127.1", "2130706433",
+        "0x7f000001", "0177.0.0.1", "127.000.0.1", "s3.example.com:0443",
+        "s3_example.com", "s3%2eexample.com", "example.123",
+        "example.9999999999", "[0:0:0:0:0:0:0:1]", "[::FFFF:127.0.0.1]",
+        "[::ffff:127.0.0.1]", "[fe80::1%25eth0]", "s3.example.com:0",
+        "s3.example.com:65536", "s3.example.com:", "-bad.example.com",
+        "bad-.example.com", "a..example.com",
+    ] {
+        assert ssrf_canonical_authority(bad) is .Err(_)
+    }
+}
+
+test "ssrf resolved gate is global-only and anti-rebinding" {
+    assert ssrf_check_resolved(
+        "s3.example.com", ["93.184.216.34"], false,
+    ) is .Ok(_)
+    assert ssrf_check_resolved(
+        "s3.example.com", ["2001:4860:4860::8888"], false,
+    ) is .Ok(_)
+    // Private, loopback, CGNAT, documentation, mapped, and
+    // metadata answers are refused without the opt-in.
+    for bad in [
+        "10.0.0.5", "172.16.0.9", "192.168.1.10", "127.0.0.1",
+        "100.64.0.1", "169.254.169.254", "192.0.2.1", "198.51.100.7",
+        "203.0.113.9", "224.0.0.1", "0.0.0.0", "::1", "fe80::1",
+        "fd00:ec2::254", "::ffff:127.0.0.1", "2001:db8::1",
+        "100.100.100.200",
+    ] {
+        assert ssrf_check_resolved("s3.example.com", [bad.clone()], false) is .Err(_)
+    }
+    // Mixed global+private is a rebinding shape: refused in
+    // both modes.
+    assert ssrf_check_resolved(
+        "s3.example.com", ["93.184.216.34", "127.0.0.1"], false,
+    ) is .Err(_)
+    assert ssrf_check_resolved(
+        "s3.example.com", ["93.184.216.34", "127.0.0.1"], true,
+    ) is .Err(_)
+    // Empty, non-canonical, and oversize answers fail closed.
+    assert ssrf_check_resolved("s3.example.com", [], false) is .Err(_)
+    assert ssrf_check_resolved(
+        "s3.example.com", ["0177.0.0.1"], true,
+    ) is .Err(_)
+    assert ssrf_check_resolved(
+        "s3.example.com", ["not-an-ip"], false,
+    ) is .Err(_)
+    // The private opt-in admits a uniform private answer (local
+    // MinIO) but never metadata/link-local.
+    assert ssrf_check_resolved("127.0.0.1:9000", ["127.0.0.1"], true) is .Ok(_)
+    assert ssrf_check_resolved(
+        "minio.lan", ["192.168.1.10"], true,
+    ) is .Ok(_)
+    assert ssrf_check_resolved(
+        "minio.lan", ["169.254.169.254"], true,
+    ) is .Err(_)
+    assert ssrf_check_resolved(
+        "minio.lan", ["fd00:ec2::254"], true,
+    ) is .Err(_)
+    assert ssrf_check_resolved(
+        "minio.lan", ["100.100.100.200"], true,
+    ) is .Err(_)
+    // An IP literal must resolve to itself; localhost must stay
+    // on loopback.
+    assert ssrf_check_resolved(
+        "93.184.216.34", ["93.184.216.35"], false,
+    ) is .Err(_)
+    assert ssrf_check_resolved(
+        "localhost:9000", ["127.0.0.1", "::1"], true,
+    ) is .Ok(_)
+    assert ssrf_check_resolved(
+        "localhost:9000", ["93.184.216.34"], true,
+    ) is .Err(_)
+    assert ssrf_ip_is_global("8.8.8.8")
+    assert !ssrf_ip_is_global("8.8.8.256")
+    assert !ssrf_ip_is_global("::ffff:8.8.8.8")
+}
+
+test "ssrf endpoint gate needs canonical form and private opt-in" {
+    let public_config = client_test_config()
+    assert ssrf_validate_endpoint(
+        public_config, ClientOptions {},
+    ) is .Ok(_)
+    let upper = client_test_config()
+    upper.endpoint = "https://S3.EXAMPLE.COM"
+    assert ssrf_validate_endpoint(upper, ClientOptions {}) is .Err(_)
+    let upper_scheme = client_test_config()
+    upper_scheme.endpoint = "HTTPS://s3.example.com"
+    assert ssrf_validate_endpoint(
+        upper_scheme, ClientOptions {},
+    ) is .Err(_)
+    let local = client_test_config()
+    local.endpoint = "http://127.0.0.1:9000"
+    assert ssrf_validate_endpoint(local, ClientOptions {}) is .Err(_)
+    assert ssrf_validate_endpoint(
+        local, ClientOptions { allow_private_endpoint: true },
+    ) is .Ok(_)
+    let metadata = client_test_config()
+    metadata.endpoint = "http://169.254.169.254"
+    metadata.allow_insecure_http = true
+    assert ssrf_validate_endpoint(
+        metadata, ClientOptions { allow_private_endpoint: true },
+    ) is .Err(_)
+    let aton = client_test_config()
+    aton.endpoint = "http://2130706433:9000"
+    assert ssrf_validate_endpoint(
+        aton, ClientOptions { allow_private_endpoint: true },
+    ) is .Err(_)
+    assert ssrf_validate_endpoint(
+        public_config, ClientOptions { timeout_ms: 10 },
+    ) is .Err(_)
+}
+
+test "http response parser accepts content-length and chunked" {
+    let plain = parse_http_response(
+        bytes_of(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\netag: \"abc\"\r\n\r\nhello",
+        ),
+        "GET", 1024,
+    )
+    match plain {
+        .Ok(resp) => {
+            assert resp.status == 200
+            assert resp.header("etag") == "\"abc\""
+            assert sha256_hex(resp.body) == sha256_hex(bytes_of("hello"))
+        }
+        .Err(m) => assert m == "unreachable",
+    }
+    let chunked = parse_http_response(
+        bytes_of(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nx-trailer: ok\r\n\r\n",
+        ),
+        "GET", 1024,
+    )
+    match chunked {
+        .Ok(resp) => assert sha256_hex(resp.body) ==
+            sha256_hex(bytes_of("hello world")),
+        .Err(m) => assert m == "unreachable",
+    }
+    let head = parse_http_response(
+        bytes_of("HTTP/1.1 200 OK\r\ncontent-length: 2500\r\n\r\n"),
+        "HEAD", 1024,
+    )
+    assert head is .Ok(_)
+    let no_content = parse_http_response(
+        bytes_of("HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n"),
+        "DELETE", 1024,
+    )
+    assert no_content is .Ok(_)
+}
+
+test "http response parser refuses smuggling shapes" {
+    // Conflicting content-length, chunked+length, folded header,
+    // bare-LF framing, trailing bytes, truncated body, oversize
+    // body, bad chunk terminator, trailer smuggling, 1xx, and a
+    // header line without a colon.
+    for bad in [
+        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\nhello!",
+        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n folded\r\n\r\nhello",
+        "HTTP/1.1 200 OK\ncontent-length: 5\n\nhello",
+        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhelloEXTRA",
+        "HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\ncontent-length: 5\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nnot-a-header\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 5\r\n\r\nhello",
+        "HTTP/1.1 999 Nope\r\ncontent-length: 0\r\n\r\n",
+        "GARBAGE\r\n\r\n",
+    ] {
+        assert parse_http_response(bytes_of(bad), "GET", 1024) is .Err(_)
+    }
+    assert parse_http_response(
+        bytes_of(
+            "HTTP/1.1 200 OK\r\ncontent-length: 5000\r\n\r\nhello",
+        ),
+        "GET", 1024,
+    ) is .Err(_)
+}
